@@ -1,5 +1,5 @@
 //! Downloads updates, checks they are ours, and installs them with one password for all.
-use crate::{Places, catalog::{TOOLS, Tool}, releases::File, scan};
+use crate::{Places, catalog::{Tool, tools}, releases::File, scan};
 use std::{fs, io, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::Sender}, thread::sleep, time::Duration};
 
 /// The Apple team every installer and app of ours is signed by.
@@ -26,7 +26,7 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
     for j in &jobs {
         if stop.load(Relaxed) { break }
         say(Msg::Step(j.tool, Step::Loading(0)));
-        let r = download(&dir, &j.file, &stop, |n| say(Msg::Step(j.tool, Step::Loading(n)))).and_then(|f| { let sum = check(&f, &TOOLS[j.tool], &j.file)?; Ok((f, sum)) });
+        let r = download(&dir, &j.file, &stop, |n| say(Msg::Step(j.tool, Step::Loading(n)))).and_then(|f| { let sum = check(&f, &tools()[j.tool], &j.file)?; Ok((f, sum)) });
         match r {
             Ok((f, sum)) => { say(Msg::Step(j.tool, Step::Ready)); ready.push((j, f, sum)) }
             Err(_) if stop.load(Relaxed) => {}
@@ -36,22 +36,22 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
     if stop.load(Relaxed) { return say(Msg::End(None)) }
     let users = in_use(&p, &ready.iter().map(|r| r.0.tool).collect::<Vec<_>>());
     let mut done = vec![];
-    for (j, f, _) in ready.iter().filter(|r| TOOLS[r.0.tool].app) {
+    for (j, f, _) in ready.iter().filter(|r| tools()[r.0.tool].app) {
         say(Msg::Step(j.tool, Step::Installing));
-        match install_app(&p, &TOOLS[j.tool], f) { Ok(()) => { done.push(j.tool); say(Msg::Step(j.tool, Step::Done)) } Err(e) => say(Msg::Step(j.tool, Step::Failed(e))) }
+        match install_app(&p, &tools()[j.tool], f) { Ok(()) => { done.push(j.tool); say(Msg::Step(j.tool, Step::Done)) } Err(e) => say(Msg::Step(j.tool, Step::Failed(e))) }
     }
-    let pkgs: Vec<_> = ready.iter().filter(|r| !TOOLS[r.0.tool].app).collect();
+    let pkgs: Vec<_> = ready.iter().filter(|r| !tools()[r.0.tool].app).collect();
     let mut end = None;
     if !pkgs.is_empty() {
         for r in &pkgs { say(Msg::Step(r.0.tool, Step::Installing)) }
         say(Msg::Password);
-        let script = script(&p, &pkgs.iter().map(|r| (TOOLS[r.0.tool].slug, r.1.as_path(), r.2.as_str())).collect::<Vec<_>>());
+        let script = script(&p, &pkgs.iter().map(|r| (tools()[r.0.tool].slug, r.1.as_path(), r.2.as_str())).collect::<Vec<_>>());
         match as_admin(&p, &script) {
             Ok(out) => for r in &pkgs {
-                let slug = TOOLS[r.0.tool].slug;
+                let slug = tools()[r.0.tool].slug;
                 let said = out.lines().any(|l| l == format!("ok {slug}"));
                 // what counts is what is on the disk now
-                let copies = scan::scan(&p, &TOOLS[r.0.tool]);
+                let copies = scan::scan(&p, &tools()[r.0.tool]);
                 if said && scan::have(&copies) == Some(r.0.version.as_str()) { done.push(r.0.tool); say(Msg::Step(r.0.tool, Step::Done)) }
                 else { say(Msg::Step(r.0.tool, Step::Failed(if said { "An older copy is still there".into() } else { "The installer stopped".into() }))) }
             },
@@ -69,7 +69,7 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
 
 fn sha256(f: &Path) -> Option<String> { String::from_utf8_lossy(&Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(f).output().ok()?.stdout).split_whitespace().next().map(str::to_string) }
 
-fn download(dir: &Path, f: &File, stop: &AtomicBool, said: impl Fn(u64)) -> Result<PathBuf, String> {
+pub(crate) fn download(dir: &Path, f: &File, stop: &AtomicBool, said: impl Fn(u64)) -> Result<PathBuf, String> {
     let to = dir.join(Path::new(&f.name).file_name().ok_or("Bad file name")?);
     if f.sha256.is_some() && sha256(&to) == f.sha256 { said(f.size); return Ok(to) }
     let part = to.with_extension("part");
@@ -127,6 +127,16 @@ fn as_admin(p: &Places, script: &str) -> Result<String, String> {
 
 fn install_app(p: &Places, t: &Tool, dmg: &Path) -> Result<(), String> {
     if !p.test && Command::new("/usr/bin/pgrep").args(["-xi", t.file]).stdout(Stdio::null()).status().is_ok_and(|s| s.success()) { return Err(format!("Quit {} first", t.name)) }
+    // replace the copy that is there; a new one goes into Applications
+    let apps = p.root.join("Applications");
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    let to = scan::scan(p, t).first().map(|c| c.path.clone()).unwrap_or_else(|| apps.join(format!("{}.app", t.file)));
+    swap(p, t, dmg, &to, None)
+}
+
+/// Puts the app from a disk image at `to`, after checking that it is signed by us. `own` is for this app itself: the version
+/// it has to be, and where the copy it replaces is kept.
+pub(crate) fn swap(p: &Places, t: &Tool, dmg: &Path, to: &Path, own: Option<(&str, &Path)>) -> Result<(), String> {
     let at = p.support().join("dmg");
     let _ = fs::create_dir_all(&at);
     let sh = |c: &str, a: &[&std::ffi::OsStr]| Command::new(c).args(a).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -136,27 +146,39 @@ fn install_app(p: &Places, t: &Tool, dmg: &Path) -> Result<(), String> {
         let from = at.join(format!("{}.app", t.file));
         let ours = format!("-R=anchor apple generic and certificate leaf[subject.OU] = \"{TEAM}\"");
         if !sh("/usr/bin/codesign", &[o("--verify"), o("--deep"), o("--strict"), std::ffi::OsStr::new(&ours), from.as_os_str()]) { return Err("The app is not signed by SpaceKidLabs".to_string()) }
-        let apps = p.root.join("Applications");
-        fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
-        // replace the copy that is there; a new one goes into Applications
-        let to = scan::scan(p, t).first().map(|c| c.path.clone()).unwrap_or_else(|| apps.join(format!("{}.app", t.file)));
-        let (new, old) = (to.with_extension("app.new"), to.with_extension("app.old"));
+        if let Some((want, _)) = own && scan::version(&from).as_deref() != Some(want) { return Err("The download is another version".into()) }
+        let (new, old) = (to.with_extension("app.new"), own.map(|o| o.1.to_path_buf()).unwrap_or_else(|| to.with_extension("app.old")));
         let clear = |f: &Path| match fs::remove_dir_all(f) { Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()), _ => Ok(()) };
         clear(&new)?; clear(&old)?;
         if !sh("/usr/bin/ditto", &[from.as_os_str(), new.as_os_str()]) { let _ = clear(&new); return Err("Could not write to Applications".into()) }
-        if to.exists() { fs::rename(&to, &old).map_err(|e| e.to_string())? }
-        if let Err(e) = fs::rename(&new, &to) { let _ = fs::rename(&old, &to); return Err(e.to_string()) }
-        clear(&old)
+        if !to.exists() { return fs::rename(&new, to).map_err(|e| e.to_string()) }
+        // both change places in one go, so there is always an app; a disk that can't do that gets two steps
+        if exchange(&new, to) { let _ = fs::rename(&new, &old); } else {
+            fs::rename(to, &old).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::rename(&new, to) { let _ = fs::rename(&old, to); return Err(e.to_string()) }
+        }
+        if own.is_none() { clear(&old)? }
+        Ok(())
     })();
     sh("/usr/bin/hdiutil", &[o("detach"), o("-force"), at.as_os_str()]);
     r
 }
+#[cfg(target_os = "macos")]
+fn exchange(a: &Path, b: &Path) -> bool {
+    use std::{ffi::{CString, c_char, c_int, c_uint}, os::unix::ffi::OsStrExt};
+    unsafe extern "C" { fn renamex_np(a: *const c_char, b: *const c_char, flags: c_uint) -> c_int; }
+    let (Ok(a), Ok(b)) = (CString::new(a.as_os_str().as_bytes()), CString::new(b.as_os_str().as_bytes())) else { return false };
+    // Safety: two valid C strings; 2 = RENAME_SWAP
+    unsafe { renamex_np(a.as_ptr(), b.as_ptr(), 2) == 0 }
+}
+#[cfg(not(target_os = "macos"))]
+fn exchange(_: &Path, _: &Path) -> bool { false }
 
 /// Which running programs have an installed copy of these tools open: (tool, program).
-fn in_use(p: &Places, tools: &[usize]) -> Vec<(usize, String)> {
+fn in_use(p: &Places, which: &[usize]) -> Vec<(usize, String)> {
     let mut v = vec![];
-    for &i in tools.iter().filter(|i| !TOOLS[**i].app) {
-        for c in scan::scan(p, &TOOLS[i]) {
+    for &i in which.iter().filter(|i| !tools()[**i].app) {
+        for c in scan::scan(p, &tools()[i]) {
             let Ok(dir) = fs::read_dir(c.path.join("Contents/MacOS")) else { continue };
             for bin in dir.flatten() {
                 let Ok(out) = Command::new("/usr/sbin/lsof").arg("-Fc").arg("--").arg(bin.path()).output() else { continue };

@@ -1,6 +1,6 @@
-//! What is out: asked once from the site for all tools, or from GitHub for a tool the site has no answer for. Kept on disk
+//! What there is and what is out: asked once from the site for all tools, or from GitHub for a tool the site has no answer for. Kept on disk
 //! so the app also opens without a connection.
-use crate::{Places, catalog::{TOOLS, Tool}, cmp};
+use crate::{Places, catalog::{self, ME, Tool, tools}, cmp};
 use serde::Deserialize;
 use std::{collections::HashMap, fs, path::PathBuf, process::Command};
 
@@ -37,25 +37,71 @@ fn fresh(p: &Places, t: &Tool, now: bool) -> bool {
     age.is_some_and(|e| e.as_secs() < if now { 60 } else { 3600 }) && !cached(p, t).is_empty()
 }
 
-/// One question to the site for every tool (worker/updates.ts there). Each tool's part is kept as if GitHub had sent it,
-/// so `fetch` finds it fresh. Nothing is kept when the site can't answer, and `fetch` then asks GitHub.
-pub fn ask_site(p: &Places, now: bool) {
+/// One question to the site for everything (worker/updates.ts there): the list of tools, and each one's releases, which are
+/// kept as if GitHub had sent them, so `fetch` finds them fresh. Nothing is kept when the site can't answer, and `fetch`
+/// then asks GitHub. None = no answer; otherwise the list, if there was a new look at it.
+pub fn ask_site(p: &Places, now: bool) -> Option<Option<Vec<Tool>>> {
     #[derive(Deserialize)]
-    struct All { tools: HashMap<String, serde_json::Value> }
-    if TOOLS.iter().all(|t| fresh(p, t, now)) { return }
+    struct All { list: Option<serde_json::Value>, tools: HashMap<String, serde_json::Value> }
+    if tools().iter().all(|t| fresh(p, t, now)) { return Some(None) }
     let mut c = Command::new("/usr/bin/curl");
     if !p.test { c.args(["--proto", "=https"]); }
-    let Ok(out) = c.args(["-sSf", "-m", "20", "--max-filesize", "5000000", "--compressed", "-A", "updater"]).arg(format!("{}/api/updates", p.site)).output() else { return };
-    if !out.status.success() || fs::create_dir_all(p.support().join("releases")).is_err() { return }
-    let Ok(all) = serde_json::from_slice::<All>(&out.stdout) else { return };
-    for t in TOOLS.iter() {
+    let out = c.args(["-sSf", "-m", "20", "--max-filesize", "5000000", "--compressed", "-A", "updater"]).arg(format!("{}/api/updates", p.site)).output().ok()?;
+    if !out.status.success() || fs::create_dir_all(p.support().join("releases")).is_err() { return None }
+    let all: All = serde_json::from_slice(&out.stdout).ok()?;
+    let raw = all.list.and_then(|l| serde_json::to_vec(&l).ok());
+    let list = raw.as_deref().and_then(catalog::parse);
+    if list.is_some() && let Some(j) = &raw { catalog::keep(p, j) }
+    let mut any = false;
+    for t in list.as_deref().unwrap_or(tools()).iter().chain([&ME]) {
         let Some(j) = all.tools.get(t.slug).and_then(|v| serde_json::to_vec(v).ok()) else { continue };
         if parse(&j, t).is_none_or(|v| v.is_empty()) { continue }
         let new = kept(p, t).with_extension("site");
+        any = true;
         // GitHub's tag belongs to GitHub's own answer
         if fs::write(&new, &j).is_ok() && fs::rename(&new, kept(p, t)).is_ok() { let _ = fs::remove_file(kept(p, t).with_extension("etag")); }
     }
+    any.then_some(list)
 }
+
+/// The site's picture of each tool, kept as a JPEG at most 1020 pixels wide. Only a picture that changed is sent again.
+/// `new` is told the slug of each one that came in.
+pub fn pictures(p: &Places, new: impl Fn(&'static str)) {
+    let dir = p.support().join("pictures");
+    if fs::create_dir_all(&dir).is_err() { return }
+    for t in tools() {
+        let (tag, tag_new, got) = (dir.join(format!("{}.etag", t.slug)), dir.join(format!("{}.etag.new", t.slug)), dir.join(format!("{}.new", t.slug)));
+        if !picture(p, t).exists() { let _ = fs::remove_file(&tag); }
+        let mut c = Command::new("/usr/bin/curl");
+        if !p.test { c.args(["--proto", "=https"]); }
+        let ok = c.args(["-sSf", "-m", "20", "--max-filesize", "4000000", "-A", "updater"]).arg("--etag-compare").arg(&tag).arg("--etag-save").arg(&tag_new).arg("-o").arg(&got).arg(format!("{}/tools/{}.webp", p.site, t.slug)).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        // an empty file or none at all: not changed
+        if ok && let Some(j) = fs::read(&got).ok().and_then(|b| shrink(&b)) && fs::write(dir.join("part"), j).is_ok() && fs::rename(dir.join("part"), picture(p, t)).is_ok() { let _ = fs::rename(&tag_new, &tag); new(t.slug) }
+        let _ = (fs::remove_file(&got), fs::remove_file(&tag_new));
+    }
+}
+pub fn picture(p: &Places, t: &Tool) -> PathBuf { p.support().join(format!("pictures/{}.jpg", t.slug)) }
+fn shrink(webp: &[u8]) -> Option<Vec<u8>> {
+    let mut r = image::ImageReader::with_format(std::io::Cursor::new(webp), image::ImageFormat::WebP);
+    let mut l = image::Limits::default();
+    (l.max_image_width, l.max_image_height) = (Some(6000), Some(6000));
+    r.limits(l);
+    let im = r.decode().ok()?;
+    let mut im = if im.width() > 1020 { im.resize(1020, 6000, image::imageops::FilterType::Lanczos3) } else { im }.to_rgba8();
+    // see-through corners get the colour just inside them, so no other colour shines through
+    let (w, h) = im.dimensions();
+    if w < 40 || h < 40 { return None }
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        let c = im.get_pixel(x, y).0;
+        if c[3] < 255 { let e = im.get_pixel(if x < w / 2 { 24 } else { w - 25 }, if y < h / 2 { 3 } else { h - 4 }).0; let a = c[3] as u32; im.put_pixel(x, y, image::Rgba([0, 1, 2, 3].map(|k| if k == 3 { 255 } else { ((c[k] as u32 * a + e[k] as u32 * (255 - a)) / 255) as u8 }))); }
+    }
+    let mut out = std::io::Cursor::new(vec![]);
+    image::DynamicImage::ImageRgba8(im).to_rgb8().write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)).ok()?;
+    Some(out.into_inner())
+}
+
+/// This app's own releases. GitHub is only asked when the site gave no answer at all: until the app is out, neither knows it.
+pub fn own(p: &Places, site: bool, now: bool) -> Vec<Release> { if site { cached(p, &ME) } else { fetch(p, &ME, now).unwrap_or_else(|_| cached(p, &ME)) } }
 
 /// The releases of one tool: what is kept when it is fresh, otherwise GitHub's answer. GitHub answers 60 questions an hour
 /// per connection, which is why the site is asked first.

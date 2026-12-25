@@ -2,6 +2,7 @@
 pub mod catalog;
 pub mod install;
 pub mod notes;
+pub mod own;
 pub mod releases;
 pub mod scan;
 

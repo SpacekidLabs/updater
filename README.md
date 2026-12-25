@@ -3,6 +3,7 @@
 Mac app that keeps the released SpaceKidLabs plugins up to date. Rust + egui.
 
 - `scripts/bundle.sh` builds and installs `~/Applications/SpaceKidLabs.app` (local, not notarized).
-- `src/catalog.rs` is the list of tools: a new release needs one line and a picture in `assets/shots`.
+- The list of tools (names, colours, pictures) comes from the site's `/api/updates`, so a new release shows up without a new version of the app. `src/catalog.rs` has the ones built in for the first start without a connection.
+- `src/own.rs`: the app updates itself from its own releases (`SpaceKidLabs-<version>.dmg`, made by `scripts/dmg.sh`). A version that doesn't start is undone.
 - `scripts/test-root.sh <folder>` makes a scratch copy of the installed plugins. Start the app with `SKL_ROOT=<folder>` and it works only in there and never asks for a password.
 - Before installing: size, SHA-256 from GitHub, our Apple team signature, notarization. The packages are then installed by macOS's own `installer`, with one password for all.

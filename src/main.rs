@@ -2,9 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
 use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::Instant};
-use updater::{Places, catalog::TOOLS, cmp, install::{self, Job, Msg, Step}, notes, releases::{self, Release}, scan::{self, Copy}};
+use updater::{Places, catalog::{self, Tool, tools}, cmp, install::{self, Job, Msg, Step}, notes, own, releases::{self, Release}, scan::{self, Copy}};
 
-const N: usize = TOOLS.len();
 const W: f32 = 900.0;
 /// The least height: what the What's new page needs.
 const LOW: f32 = 674.0;
@@ -20,21 +19,23 @@ const fn hex(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as
 fn font(name: &str, size: f32) -> FontId { FontId::new(size, FontFamily::Name(name.into())) }
 fn mb(b: u64) -> String { let m = b as f64 / 1048576.0; if m < 99.95 { format!("{m:.1}") } else { format!("{m:.0}") } }
 
-enum Ev { Found(Vec<Vec<Copy>>), Releases(usize, Result<Vec<Release>, String>), Run(Msg) }
+enum Ev { Found(Vec<Vec<Copy>>), List(Option<Option<Vec<Tool>>>, bool), Releases(usize, Result<Vec<Release>, String>), Picture(&'static str), Run(Msg), Own(Option<Release>), Mine(Mine) }
+/// The app's own update.
+enum Mine { Idle, Loading(u64), Installing, Reopen, Failed(String) }
 
 struct App {
     at: Places, tx: mpsc::Sender<Ev>, rx: mpsc::Receiver<Ev>,
     copies: Vec<Vec<Copy>>, out: Vec<Vec<Release>>, asking: usize, scanned: bool, trouble: Option<String>, checked: Option<(Instant, String)>,
     steps: BTreeMap<usize, Step>, jobs: Vec<usize>, running: bool, password: bool, stop: Arc<AtomicBool>, note: Option<String>,
     skip: BTreeMap<String, String>, page: Option<usize>, was: HashMap<usize, String>,
-    thumbs: Vec<TextureHandle>, shots: HashMap<usize, TextureHandle>, mark: Vec<Pos2>, tall: f32,
+    own: Option<Release>, mine: Mine, shots: HashMap<&'static str, TextureHandle>, mark: Vec<Pos2>, tall: f32,
     frame: u32, script: Vec<(u32, egui::Event)>, shot: Option<(PathBuf, Vec<u32>)>,
 }
 
 fn clock() -> String { String::from_utf8_lossy(&std::process::Command::new("/bin/date").arg("+%H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string() }
-fn picture(ctx: &egui::Context, name: String, jpg: &[u8]) -> TextureHandle {
-    let im = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).expect("a bundled picture").to_rgba8();
-    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], &im), egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
+fn picture(ctx: &egui::Context, name: String, jpg: &[u8]) -> Option<TextureHandle> {
+    let im = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+    Some(ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], &im), egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR }))
 }
 
 /// The window opens as tall as it last was, so it doesn't jump when the list comes in.
@@ -102,13 +103,14 @@ impl App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mark = include_str!("../assets/mark.svg").split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("").split(['M', 'L', 'Z']).filter_map(|p| { let mut n = p.split_whitespace().filter_map(|x| x.parse().ok()); Some(pos2(n.next()?, n.next()?)) }).collect();
         let at = Places::new();
+        if let Some(v) = catalog::last(&at) { catalog::set(v) }
         let (tx, rx) = mpsc::channel();
         let env = |k: &str| std::env::var(k).ok();
         let mut a = App {
-            out: TOOLS.iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; N], asking: 0, scanned: false, trouble: None, checked: None,
+            out: tools().iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; tools().len()], asking: 0, scanned: false, trouble: None, checked: None,
             steps: BTreeMap::new(), jobs: vec![], running: false, password: false, stop: Arc::default(), note: None,
             skip: std::fs::read(at.support().join("skipped.json")).ok().and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default(), page: None, was: HashMap::new(),
-            thumbs: TOOLS.iter().map(|t| picture(&cc.egui_ctx, format!("{}-s", t.slug), t.thumb)).collect(), shots: HashMap::new(), mark, tall: last_height(&at), at, tx, rx,
+            own: None, mine: Mine::Idle, shots: HashMap::new(), mark, tall: last_height(&at), at, tx, rx,
             frame: 0, script: env("UPDATER_SCRIPT").map(|s| script(&s)).unwrap_or_default(), shot: env("UPDATER_SHOT").map(|p| (p.into(), env("UPDATER_FRAMES").unwrap_or("120".into()).split(',').filter_map(|n| n.parse().ok()).collect())),
         };
         a.check(&cc.egui_ctx, false);
@@ -119,9 +121,9 @@ impl App {
     fn have(&self, i: usize) -> Option<&str> { scan::have(&self.copies[i]) }
     fn newest(&self, i: usize) -> Option<&Release> { self.out[i].iter().find(|r| r.file.is_some()) }
     fn behind(&self, i: usize) -> bool { matches!((self.have(i), self.newest(i)), (Some(h), Some(n)) if cmp(h, &n.version).is_lt()) }
-    fn skipped(&self, i: usize) -> bool { self.newest(i).is_some_and(|n| self.skip.get(TOOLS[i].slug) == Some(&n.version)) }
+    fn skipped(&self, i: usize) -> bool { self.newest(i).is_some_and(|n| self.skip.get(tools()[i].slug) == Some(&n.version)) }
     /// The rows on top: everything to update, and what this run is doing or has done.
-    fn waiting(&self) -> Vec<usize> { (0..N).filter(|i| self.steps.contains_key(i) || self.behind(*i) && !self.skipped(*i)).collect() }
+    fn waiting(&self) -> Vec<usize> { (0..tools().len()).filter(|i| self.steps.contains_key(i) || self.behind(*i) && !self.skipped(*i)).collect() }
     fn todo(&self) -> Vec<usize> { self.waiting().into_iter().filter(|i| self.steps.get(i) != Some(&Step::Done)).collect() }
     /// A newer copy stands beside an old one: the update is only there to clear the old one.
     fn old_copy(&self, i: usize) -> bool { let c = &self.copies[i]; self.newest(i).is_some_and(|n| c.iter().any(|c| c.version == n.version) && self.behind(i) && { let h = self.have(i).unwrap_or(""); let old = c.iter().find(|c| c.version == h).and_then(|c| c.path.parent().map(|p| p.starts_with(&self.at.home))); let new = c.iter().find(|c| c.version == n.version).and_then(|c| c.path.parent().map(|p| p.starts_with(&self.at.home))); old != new }) }
@@ -130,30 +132,61 @@ impl App {
     // ---- actions ----
     fn look(&self, ctx: &egui::Context) {
         let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || { let _ = tx.send(Ev::Found(TOOLS.iter().map(|t| scan::scan(&at, t)).collect())); ctx.request_repaint() });
+        std::thread::spawn(move || { let _ = tx.send(Ev::Found(tools().iter().map(|t| scan::scan(&at, t)).collect())); ctx.request_repaint() });
     }
     fn check(&mut self, ctx: &egui::Context, now: bool) {
-        if self.asking > 0 || self.running { return }
-        (self.asking, self.trouble) = (N, None);
+        if self.asking > 0 || self.running || self.busy() { return }
+        (self.asking, self.trouble) = (1, None);
         self.steps.clear();
         self.look(ctx);
         let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || { let _ = tx.send(Ev::List(releases::ask_site(&at, now), now)); ctx.request_repaint() });
+    }
+    /// The site has answered, or it can't: every tool's releases come from what is kept now, or from GitHub.
+    fn ask(&mut self, answer: Option<Option<Vec<Tool>>>, now: bool, ctx: &egui::Context) {
+        let (site, list) = (answer.is_some(), answer.flatten());
+        let news = list.is_some();
+        if let Some(v) = list && !self.running { self.adopt(v); self.look(ctx) }
+        self.asking = tools().len();
+        let go = |f: Box<dyn FnOnce(&Places, &dyn Fn(Ev)) + Send>| { let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone()); std::thread::spawn(move || f(&at, &|e| { let _ = tx.send(e); ctx.request_repaint() })); };
+        for (i, t) in tools().iter().enumerate() { go(Box::new(move |at, say| say(Ev::Releases(i, releases::fetch(at, t, now))))) }
+        if own::bundle(&self.at).is_some() { go(Box::new(move |at, say| say(Ev::Own(own::newer(&releases::own(at, site, now)).cloned())))) }
+        if news { go(Box::new(|at, say| releases::pictures(at, |s| say(Ev::Picture(s))))) }
+    }
+    /// Another list than before: what is known of each tool moves to its new place.
+    fn adopt(&mut self, v: Vec<Tool>) {
+        let old = tools();
+        if v == old { return }
+        catalog::set(v);
+        let to = |i: usize| tools().iter().position(|t| t.slug == old[i].slug);
+        let (mut copies, mut out) = (vec![vec![]; tools().len()], tools().iter().map(|t| releases::cached(&self.at, t)).collect::<Vec<_>>());
+        for (i, (c, o)) in std::mem::take(&mut self.copies).into_iter().zip(std::mem::take(&mut self.out)).enumerate() { if let Some(n) = to(i) { copies[n] = c; if out[n].is_empty() { out[n] = o } } }
+        (self.copies, self.out) = (copies, out);
+        self.steps = std::mem::take(&mut self.steps).into_iter().filter_map(|(i, s)| Some((to(i)?, s))).collect();
+        self.was = std::mem::take(&mut self.was).into_iter().filter_map(|(i, s)| Some((to(i)?, s))).collect();
+        self.jobs.clear();
+        self.page = self.page.and_then(to);
+    }
+    fn busy(&self) -> bool { !matches!(self.mine, Mine::Idle | Mine::Failed(_)) }
+    /// Updates the app itself, then quits and opens the new one.
+    fn update_own(&mut self, ctx: &egui::Context) {
+        let Some(new) = self.own.clone().filter(|_| !self.running && !self.busy()) else { return };
+        (self.mine, self.page, self.stop) = (Mine::Loading(0), None, Arc::default());
+        let (at, stop, tx, ctx) = (self.at.clone(), self.stop.clone(), self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            releases::ask_site(&at, now);
-            for i in 0..N {
-                let (at, tx, ctx) = (at.clone(), tx.clone(), ctx.clone());
-                std::thread::spawn(move || { let _ = tx.send(Ev::Releases(i, releases::fetch(&at, &TOOLS[i], now))); ctx.request_repaint() });
-            }
+            let say = |m| { let _ = tx.send(Ev::Mine(m)); ctx.request_repaint() };
+            let done = own::update(&at, &new, &stop, |n| say(n.map_or(Mine::Installing, Mine::Loading)));
+            say(match done { Ok(()) => Mine::Reopen, Err(_) if stop.load(Relaxed) => Mine::Idle, Err(e) => Mine::Failed(e) });
         });
     }
     fn update(&mut self, v: Vec<usize>, ctx: &egui::Context) {
-        if self.running { return }
+        if self.running || self.busy() { return }
         let jobs: Vec<Job> = v.iter().filter_map(|&i| { let n = self.newest(i)?; Some(Job { tool: i, version: n.version.clone(), file: n.file.clone()? }) }).collect();
         if jobs.is_empty() { return }
         self.steps.retain(|_, s| *s == Step::Done);
         self.jobs = jobs.iter().map(|j| j.tool).collect();
         for &i in &self.jobs { self.steps.insert(i, Step::Waiting); if let Some(h) = scan::have(&self.copies[i]) { self.was.insert(i, h.into()); } }
-        for &i in &self.jobs { self.skip.remove(TOOLS[i].slug); }
+        for &i in &self.jobs { self.skip.remove(tools()[i].slug); }
         self.save();
         (self.running, self.password, self.note, self.stop) = (true, false, None, Arc::default());
         let (at, stop, tx, ctx) = (self.at.clone(), self.stop.clone(), self.tx.clone(), ctx.clone());
@@ -169,7 +202,16 @@ impl App {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Ev::Found(c) => (self.copies, self.scanned) = (c, true),
+                // a list from before the tools changed is of no use
+                Ev::Found(c) => if c.len() == tools().len() { (self.copies, self.scanned) = (c, true) },
+                Ev::List(l, now) => self.ask(l, now, ctx),
+                Ev::Picture(slug) => { self.shots.remove(slug); }
+                Ev::Own(r) => self.own = r,
+                Ev::Mine(Mine::Reopen) => match own::reopen(&self.at, self.own.as_ref().map_or("", |r| &r.version)) {
+                    Ok(()) => { self.mine = Mine::Reopen; ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
+                    Err(_) => self.mine = Mine::Failed("Updated. Quit the app and open it again".into()),
+                },
+                Ev::Mine(m) => self.mine = m,
                 Ev::Releases(i, r) => {
                     self.asking = self.asking.saturating_sub(1);
                     match r { Ok(v) => self.out[i] = v, Err(e) => self.trouble = Some(e) }
@@ -222,7 +264,12 @@ impl App {
         if hit.clicked() && !busy { self.check(&ctx, true) }
     }
 
-    fn picture_of(&mut self, ctx: &egui::Context, i: usize) -> TextureHandle { self.shots.entry(i).or_insert_with(|| picture(ctx, TOOLS[i].slug.into(), TOOLS[i].shot)).clone() }
+    /// The site's picture, the built-in one, or for a new tool whose picture isn't here yet, its colour.
+    fn picture_of(&mut self, ctx: &egui::Context, i: usize) -> TextureHandle {
+        let t = &tools()[i];
+        self.shots.entry(t.slug).or_insert_with(|| std::fs::read(releases::picture(&self.at, t)).ok().and_then(|j| picture(ctx, t.slug.into(), &j)).or_else(|| picture(ctx, t.slug.into(), t.shot))
+            .unwrap_or_else(|| ctx.load_texture(t.slug, egui::ColorImage::filled([5, 3], hex(t.glow).gamma_multiply(0.5)), egui::TextureOptions::NEAREST))).clone()
+    }
     /// How much of a plugin's window is lit: all of it, or as much as is downloaded.
     fn lit(&self, i: usize) -> f32 {
         match self.steps.get(&i) { Some(Step::Loading(n)) => *n as f32 / self.size(&[i]).max(1) as f32, Some(Step::Waiting) if self.running => 0.0, _ => 1.0 }
@@ -237,16 +284,30 @@ impl App {
         self.again(ui);
         if !self.scanned || (self.asking > 0 && self.out.iter().all(|r| r.is_empty())) { p.text(area.center(), Align2::CENTER_CENTER, "Checking…", font("g7", 24.0), DIM); return }
 
-        let mut top = 62.0;
+        let mut y = 58.0;
         if let Some(n) = self.note.clone() {
-            let r = Rect::from_min_size(pos2(28.0, 58.0), vec2(844.0, 36.0));
+            let r = Rect::from_min_size(pos2(28.0, y), vec2(844.0, 36.0));
             p.rect_filled(r, 8.0, hex(0x40331a));
-            p.text(pos2(42.0, 76.0), Align2::LEFT_CENTER, n, font("g5", 14.0), hex(0xffdf9a));
-            if link(ui, pos2(858.0, 76.0), Align2::RIGHT_CENTER, "OK", font("g7", 14.0), hex(0xffdf9a), false).clicked() { self.note = None }
-            top = 110.0;
+            p.text(pos2(42.0, y + 18.0), Align2::LEFT_CENTER, n, font("g5", 14.0), hex(0xffdf9a));
+            if link(ui, pos2(858.0, y + 18.0), Align2::RIGHT_CENTER, "OK", font("g7", 14.0), hex(0xffdf9a), false).clicked() { self.note = None }
+            y += 44.0;
         }
+        if let Some(new) = self.own.clone() {
+            let r = Rect::from_min_size(pos2(28.0, y), vec2(844.0, 44.0));
+            p.rect_filled(r, 8.0, hex(0x2a2521));
+            let c = r.center().y;
+            let t = p.text(pos2(42.0, c), Align2::LEFT_CENTER, "This app", font("g7", 14.0), INK);
+            versions(&p, pos2(t.right() + 12.0, c), Some(own::VERSION), &new.version, ("g5", "g7"), 14.0, DIM, hex(catalog::ME.glow));
+            let (s, w, line, col) = match &self.mine { Mine::Failed(e) => ("Try again", 88.0, e.clone(), RED), _ => ("Update", 78.0, notes::lines(&new.notes).into_iter().next().map(|l| l.text).unwrap_or_default(), DIM) };
+            let b = Rect::from_min_size(pos2(r.right() - 7.0 - w, c - 15.0), vec2(w, 30.0));
+            let g = elide(&p, &line, font("g5", 14.0), col, b.left() - 272.0);
+            p.galley(pos2(256.0, c - g.size().y / 2.0), g, col);
+            if !self.running && button(ui, b, s, true, 13.0, Id::unique("own")).clicked() { self.update_own(&ctx) }
+            y += 52.0;
+        }
+        let top = if y > 58.0 { y + 8.0 } else { 62.0 };
         // what waits stands in big windows with the summary after them; the rest goes in a strip below. With nothing waiting the rest gets the big windows.
-        let rest: Vec<usize> = (0..N).filter(|i| !rows.contains(i) && self.have(*i).is_some()).chain((0..N).filter(|i| !rows.contains(i) && self.have(*i).is_none())).collect();
+        let rest: Vec<usize> = (0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_some()).chain((0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_none())).collect();
         let calm = rows.is_empty();
         let cols = if calm || rows.len() > 5 { 4 } else { 3 };
         let w = (844.0 - 20.0 * (cols as f32 - 1.0)) / cols as f32;
@@ -269,7 +330,7 @@ impl App {
             let (p, o) = (ui.painter().clone(), space.min + vec2(0.0, 18.0));
             let place = |n: usize| Rect::from_min_size(o + vec2(28.0 + (n % cols) as f32 * (w + 20.0), head + (n / cols) as f32 * pitch), vec2(w, h));
             if calm {
-                let unknown = (0..N).any(|i| self.have(i).is_some() && self.newest(i).is_none());
+                let unknown = (0..tools().len()).any(|i| self.have(i).is_some() && self.newest(i).is_none());
                 p.text(o + vec2(28.0, 26.0), Align2::LEFT_CENTER, if unknown { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", 30.0), INK);
                 for (n, &i) in rest.iter().enumerate() { self.quiet(ui, i, place(n), &mut go, &mut open) }
                 return;
@@ -277,8 +338,8 @@ impl App {
             // all the light first, so no window stands in another one's glow
             let hits: Vec<Response> = rows.iter().enumerate().map(|(n, &i)| {
                 let hit = ui.interact(Rect::from_min_size(place(n).min, vec2(w, h + 48.0)), Id::unique(("window", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("What's new in {}", TOOLS[i].name)));
-                glow(&p, place(n), hex(TOOLS[i].glow), ((if hit.hovered() { 200.0 } else { 135.0 }) * self.lit(i)) as u8);
+                hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("What's new in {}", tools()[i].name)));
+                glow(&p, place(n), hex(tools()[i].glow), ((if hit.hovered() { 200.0 } else { 135.0 }) * self.lit(i)) as u8);
                 hit
             }).collect();
             for (n, (&i, hit)) in rows.iter().zip(hits).enumerate() {
@@ -328,7 +389,7 @@ impl App {
         window(&p, &t, r, 8.0, self.lit(i));
         let step = self.steps.get(&i);
         let Some(new) = self.newest(i) else { return };
-        let (y, right, light) = (r.bottom() + 26.0, r.right(), hex(TOOLS[i].glow));
+        let (y, right, light) = (r.bottom() + 26.0, r.right(), hex(tools()[i].glow));
         let say = |s: &str, c: Color32| p.text(pos2(right, y), Align2::RIGHT_CENTER, s, font("g5", 13.0), c).left();
         let left = match step {
             Some(Step::Done) => { let x = say("Updated", light); tick(&p, pos2(x - 13.0, y), 1.0, light); x - 22.0 }
@@ -345,7 +406,7 @@ impl App {
             }
         };
         let room = left - r.left() - 8.0;
-        p.galley(pos2(r.left(), y - 19.0), elide(&p, TOOLS[i].name, font("g7", if small { 14.5 } else { 16.0 }), INK, room), INK);
+        p.galley(pos2(r.left(), y - 19.0), elide(&p, tools()[i].name, font("g7", if small { 14.5 } else { 16.0 }), INK, room), INK);
         if let Some(Step::Failed(e)) = step {
             let g = elide(&p, e, font("g5", 13.0), RED, room);
             let at = Rect::from_min_size(pos2(r.left(), y + 2.0), g.size());
@@ -358,13 +419,13 @@ impl App {
     fn quiet(&mut self, ui: &mut Ui, i: usize, r: Rect, go: &mut Vec<usize>, open: &mut Option<usize>) {
         let p = ui.painter().clone();
         let hit = ui.interact(Rect::from_min_size(r.min, r.size() + vec2(0.0, 22.0)), Id::unique(("quiet", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, TOOLS[i].name));
-        let t = if r.width() > 140.0 { self.picture_of(ui.ctx(), i) } else { self.thumbs[i].clone() };
-        if hit.hovered() { glow(&p, r, hex(TOOLS[i].glow), 100) }
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tools()[i].name));
+        let t = self.picture_of(ui.ctx(), i);
+        if hit.hovered() { glow(&p, r, hex(tools()[i].glow), 100) }
         window(&p, &t, r, 5.0, 1.0);
         if !hit.hovered() && !self.waiting().is_empty() { p.rect_filled(r, 5.0, ROOM.gamma_multiply(0.22)); }
         let at = |y: f32| pos2(r.left(), r.bottom() + y);
-        p.text(at(14.0), Align2::LEFT_CENTER, TOOLS[i].name, font("g7", 13.0), INK);
+        p.text(at(14.0), Align2::LEFT_CENTER, tools()[i].name, font("g7", 13.0), INK);
         match (self.have(i), self.newest(i)) {
             (Some(h), Some(new)) if self.behind(i) => { p.text(at(31.0), Align2::LEFT_CENTER, format!("{h}, {} skipped", new.version), font("g5", 12.5), DIM); }
             (Some(h), _) => { p.text(at(31.0), Align2::LEFT_CENTER, h, font("g5", 12.5), DIM); }
@@ -374,9 +435,34 @@ impl App {
         if hit.clicked() { *open = Some(i) }
     }
 
+    /// While the app updates itself: its mark fills with light like the plugins' windows do.
+    fn own_page(&mut self, ui: &mut Ui, area: Rect) {
+        let (p, light) = (ui.painter().clone(), hex(catalog::ME.glow));
+        p.rect_filled(area, 0.0, ROOM);
+        self.header(ui, INK);
+        let Some(new) = self.own.clone() else { return };
+        let all = new.file.as_ref().map_or(1, |f| f.size).max(1);
+        let u = if let Mine::Loading(n) = self.mine { n as f32 / all as f32 } else { 1.0 };
+        let mid = pos2(area.center().x, area.center().y - 78.0);
+        let r = Rect::from_center_size(mid, vec2(190.0, 190.0));
+        glow(&p, r, light, (110.0 * u) as u8);
+        let line = |p: &egui::Painter, c: Color32| { p.add(Shape::closed_line(self.mark.iter().map(|q| r.min + (vec2(q.x, q.y) - vec2(6.0, 6.0)) * (190.0 / 52.0)).collect(), Stroke::new(8.0, c))); };
+        line(&p, EDGE);
+        let lit = r.expand(6.0);
+        line(&p.with_clip_rect(Rect::from_min_size(lit.min, vec2(lit.width() * u.min(1.0), lit.height()))), light);
+        p.text(pos2(mid.x, r.bottom() + 44.0), Align2::CENTER_CENTER, "Updating this app", font("g7", 30.0), INK);
+        let wide = |s: &str, f: &str| p.layout_no_wrap(s.into(), font(f, 16.0), INK).size().x;
+        versions(&p, pos2(mid.x - (wide(own::VERSION, "g5") + 16.0 * 1.82 + wide(&new.version, "g7")) / 2.0, r.bottom() + 80.0), Some(own::VERSION), &new.version, ("g5", "g7"), 16.0, DIM, light);
+        let y = r.bottom() + 108.0;
+        if let Mine::Loading(n) = self.mine {
+            p.text(pos2(mid.x, y), Align2::CENTER_CENTER, format!("{} of {} MB", mb(n), mb(all)), font("g5", 16.0), DIM);
+            if button(ui, Rect::from_center_size(pos2(mid.x, y + 48.0), vec2(140.0, 46.0)), "Stop", false, 16.0, Id::unique("stop own")).clicked() { self.stop.store(true, Relaxed) }
+        } else { p.text(pos2(mid.x, y), Align2::CENTER_CENTER, "It opens again in a moment", font("g5", 16.0), DIM); }
+    }
+
     fn whats_new(&mut self, ui: &mut Ui, area: Rect, i: usize) {
         let ctx = ui.ctx().clone();
-        let (t, p, light) = (&TOOLS[i], ui.painter().clone(), hex(TOOLS[i].glow));
+        let (t, p, light) = (&tools()[i], ui.painter().clone(), hex(tools()[i].glow));
         p.rect_filled(area, 0.0, ROOM);
         self.header(ui, INK);
         let mut line = self.waiting();
@@ -458,14 +544,14 @@ impl App {
             for (n, &o) in line.iter().skip(from).take(5).enumerate() {
                 let r = Rect::from_min_size(pos2(28.0 + n as f32 * 171.5, 540.0 + more), vec2(158.0, 93.0));
                 let hit = ui.interact(r, Id::unique(("tab", o)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, TOOLS[o].name));
+                hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tools()[o].name));
                 let on = o == i || hit.hovered();
-                if o == i { glow(&p, r, hex(TOOLS[o].glow), (100.0 * self.lit(o)) as u8) }
+                if o == i { glow(&p, r, hex(tools()[o].glow), (100.0 * self.lit(o)) as u8) }
                 let (t, u) = (self.picture_of(&ctx, o), if on || self.steps.contains_key(&o) { self.lit(o) } else { 0.0 });
                 window(&p, &t, r, 6.0, u);
                 let c = if on { INK } else { DIM };
-                let t = p.text(pos2(r.left(), r.bottom() + 15.0), Align2::LEFT_CENTER, TOOLS[o].name, font("g5", 13.0), c);
-                if self.steps.get(&o) == Some(&Step::Done) { tick(&p, pos2(t.right() + 14.0, t.center().y), 0.85, hex(TOOLS[o].glow)) }
+                let t = p.text(pos2(r.left(), r.bottom() + 15.0), Align2::LEFT_CENTER, tools()[o].name, font("g5", 13.0), c);
+                if self.steps.get(&o) == Some(&Step::Done) { tick(&p, pos2(t.right() + 14.0, t.center().y), 0.85, hex(tools()[o].glow)) }
                 if hit.clicked() { self.page = Some(o) }
             }
         }
@@ -546,8 +632,10 @@ impl eframe::App for App {
         self.frame += 1;
         self.events(&ctx);
         let area = ctx.content_rect();
-        match self.page { Some(i) => self.whats_new(ui, area, i), None => self.list(ui, area) }
-        if self.running { ctx.request_repaint_after(std::time::Duration::from_millis(100)) }
+        // the window is up: an update of the app itself has worked
+        if self.frame == 3 && let Some(n) = own::started(&self.at) { self.note = Some(n) }
+        if self.busy() { self.own_page(ui, area) } else { match self.page { Some(i) => self.whats_new(ui, area, i), None => self.list(ui, area) } }
+        if self.running || self.busy() || self.frame < 4 { ctx.request_repaint_after(std::time::Duration::from_millis(100)) }
         if self.shot.is_some() || !self.script.is_empty() { ctx.request_repaint_after(std::time::Duration::from_millis(16)) }
         // test picture
         if let Some((p, n)) = &self.shot && n.contains(&self.frame) {

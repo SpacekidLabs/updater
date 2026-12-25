@@ -1,13 +1,14 @@
 #!/bin/sh
-# Builds the app and installs it as ~/Applications/SpaceKidLabs.app (local only, not notarized).
+# Builds the app and installs it as ~/Applications/SpaceKidLabs.app, or as the .app given (local only, not notarized).
 set -e
 cd "$(dirname "$0")/.."
-cargo build --release
-APP="$HOME/Applications/SpaceKidLabs.app"
+cargo build --release --quiet
+BIN="${CARGO_TARGET_DIR:-target}/release/updater"
+APP="${1:-$HOME/Applications/SpaceKidLabs.app}"
 VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/updater "$APP/Contents/MacOS/updater"
+cp "$BIN" "$APP/Contents/MacOS/updater"
 cp assets/icon.icns "$APP/Contents/Resources/icon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -25,6 +26,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 PLIST
-SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' 'NR==1 && /"/ {print $2}')
-codesign --force --sign "${SIGN_ID:--}" "$APP" >/dev/null 2>&1 || codesign --force --sign - "$APP"
+# The app only updates itself to a copy signed by SpaceKidLabs, so the certificate has to be that one.
+SIGN_ID="Developer ID Application: yohai carmel (86824VTUD6)"
+if security find-identity -v -p codesigning | grep -qF "\"$SIGN_ID\""; then codesign --force --sign "$SIGN_ID" "$APP" 2>/dev/null
+else echo "note: no SpaceKidLabs certificate here, so this copy is not signed by it" >&2; codesign --force --sign - "$APP"; fi
 echo "Installed $APP"
