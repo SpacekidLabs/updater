@@ -28,6 +28,7 @@ pub fn update(p: &Places, r: &Release, stop: &AtomicBool, said: impl Fn(Option<u
     let file = r.file.as_ref().filter(|f| f.sha256.is_some()).ok_or("This version has no download")?;
     let dir = p.support().join("downloads");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    install::tidy(&dir);
     said(Some(0));
     let dmg = install::download(&dir, file, stop, |n| said(Some(n)))?;
     install::check(&dmg, &ME, file)?;
@@ -37,8 +38,8 @@ pub fn update(p: &Places, r: &Release, stop: &AtomicBool, said: impl Fn(Option<u
     done
 }
 
-/// Waits for this copy to quit and opens the new one. When that one never says it has started and isn't running either,
-/// the old copy goes back in its place. Quit right after this.
+/// Waits for this copy to quit and opens the new one. When that one goes away without having said that it started, or doesn't
+/// show up for a minute, the old copy goes back in its place. Quit right after this.
 pub fn reopen(p: &Places, version: &str) -> Result<(), String> {
     const SCRIPT: &str = r#"pid=$1 app=$2 old=$3 mark=$4 want=$5 failed=$6; shift 6
 i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done
@@ -48,16 +49,28 @@ back() {
   printf %s "$want" > "$failed"; open "$@" "$app"; exit 1
 }
 open "$@" "$app" || back "$@"
-i=0; while [ $i -lt 120 ]; do
+seen=; i=0; while [ $i -lt 300 ]; do
   [ "$(cat "$mark" 2>/dev/null)" = "$want" ] && exit 0
-  [ $i -gt 20 ] && ! pgrep -f "$app/Contents/MacOS/" >/dev/null && back "$@"
-  sleep 0.5; i=$((i+1))
+  if ps -axww -o comm= | grep -qF "$app/Contents/MacOS/"; then seen=1
+  elif [ "$seen" ] || [ $i -gt 250 ]; then
+    # it may have said so in the last moment before it was quit
+    [ "$(cat "$mark" 2>/dev/null)" = "$want" ] && exit 0
+    back "$@"
+  fi
+  sleep 0.2; i=$((i+1))
 done"#;
     let app = bundle(p).ok_or("This copy can't update itself")?;
     let mut c = Command::new("/bin/sh");
     c.args(["-c", SCRIPT, "reopen"]).arg(std::process::id().to_string()).arg(&app).arg(old(&app)).arg(mark(p)).arg(version).arg(failed(p));
     if p.test { for k in ["SKL_ROOT", "UPDATER_SITE"] { if let Ok(v) = std::env::var(k) { c.arg("--env").arg(format!("{k}={v}")); } } }
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Ends this copy at once, from any thread; everything is on disk by now.
+pub fn quit() -> ! {
+    unsafe extern "C" { fn _exit(code: i32) -> !; }
+    // Safety: takes no pointers and does not come back
+    unsafe { _exit(0) }
 }
 
 /// Called once the window is really there: says so to `reopen`, clears the old copy, and gives back what to tell the user.

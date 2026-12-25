@@ -1,7 +1,7 @@
 //! The window: the list of plugins, and one page per plugin with what changed.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
-use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::Instant};
+use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::SystemTime};
 use updater::{Places, catalog::{self, Tool, tools}, cmp, install::{self, Job, Msg, Step}, notes, own, releases::{self, Release}, scan::{self, Copy}};
 
 const W: f32 = 900.0;
@@ -19,13 +19,13 @@ const fn hex(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as
 fn font(name: &str, size: f32) -> FontId { FontId::new(size, FontFamily::Name(name.into())) }
 fn mb(b: u64) -> String { let m = b as f64 / 1048576.0; if m < 99.95 { format!("{m:.1}") } else { format!("{m:.0}") } }
 
-enum Ev { Found(Vec<Vec<Copy>>), List(Option<Option<Vec<Tool>>>, bool), Releases(usize, Result<Vec<Release>, String>), Picture(&'static str), Run(Msg), Own(Option<Release>), Mine(Mine) }
+enum Ev { Found(&'static [Tool], Vec<Vec<Copy>>), List(Option<Option<Vec<Tool>>>, bool), Releases(usize, Result<Vec<Release>, String>), Picture(&'static str), Run(Msg), Own(Option<Release>), Mine(Mine), Started(String) }
 /// The app's own update.
-enum Mine { Idle, Loading(u64), Installing, Reopen, Failed(String) }
+enum Mine { Idle, Loading(u64), Installing, Failed(String) }
 
 struct App {
     at: Places, tx: mpsc::Sender<Ev>, rx: mpsc::Receiver<Ev>,
-    copies: Vec<Vec<Copy>>, out: Vec<Vec<Release>>, asking: usize, scanned: bool, trouble: Option<String>, checked: Option<(Instant, String)>,
+    copies: Vec<Vec<Copy>>, out: Vec<Vec<Release>>, asking: usize, scanned: bool, trouble: Option<String>, checked: Option<String>, tried: Option<SystemTime>, front: bool,
     steps: BTreeMap<usize, Step>, jobs: Vec<usize>, running: bool, password: bool, stop: Arc<AtomicBool>, note: Option<String>,
     skip: BTreeMap<String, String>, page: Option<usize>, was: HashMap<usize, String>,
     own: Option<Release>, mine: Mine, shots: HashMap<&'static str, TextureHandle>, mark: Vec<Pos2>, tall: f32,
@@ -107,13 +107,16 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let env = |k: &str| std::env::var(k).ok();
         let mut a = App {
-            out: tools().iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; tools().len()], asking: 0, scanned: false, trouble: None, checked: None,
+            out: tools().iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; tools().len()], asking: 0, scanned: false, trouble: None, checked: None, tried: None, front: true,
             steps: BTreeMap::new(), jobs: vec![], running: false, password: false, stop: Arc::default(), note: None,
             skip: std::fs::read(at.support().join("skipped.json")).ok().and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default(), page: None, was: HashMap::new(),
             own: None, mine: Mine::Idle, shots: HashMap::new(), mark, tall: last_height(&at), at, tx, rx,
             frame: 0, script: env("UPDATER_SCRIPT").map(|s| script(&s)).unwrap_or_default(), shot: env("UPDATER_SHOT").map(|p| (p.into(), env("UPDATER_FRAMES").unwrap_or("120".into()).split(',').filter_map(|n| n.parse().ok()).collect())),
         };
         a.check(&cc.egui_ctx, false);
+        // a window that opens behind others isn't drawn, but it runs
+        let (at, tx, ctx) = (a.at.clone(), a.tx.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(3)); if let Some(n) = own::started(&at) { let _ = tx.send(Ev::Started(n)); ctx.request_repaint() } });
         a
     }
 
@@ -132,11 +135,11 @@ impl App {
     // ---- actions ----
     fn look(&self, ctx: &egui::Context) {
         let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || { let _ = tx.send(Ev::Found(tools().iter().map(|t| scan::scan(&at, t)).collect())); ctx.request_repaint() });
+        std::thread::spawn(move || { let t = tools(); let _ = tx.send(Ev::Found(t, t.iter().map(|t| scan::scan(&at, t)).collect())); ctx.request_repaint() });
     }
     fn check(&mut self, ctx: &egui::Context, now: bool) {
         if self.asking > 0 || self.running || self.busy() { return }
-        (self.asking, self.trouble) = (1, None);
+        (self.asking, self.trouble, self.tried) = (1, None, Some(SystemTime::now()));
         self.steps.clear();
         self.look(ctx);
         let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone());
@@ -176,7 +179,9 @@ impl App {
         std::thread::spawn(move || {
             let say = |m| { let _ = tx.send(Ev::Mine(m)); ctx.request_repaint() };
             let done = own::update(&at, &new, &stop, |n| say(n.map_or(Mine::Installing, Mine::Loading)));
-            say(match done { Ok(()) => Mine::Reopen, Err(_) if stop.load(Relaxed) => Mine::Idle, Err(e) => Mine::Failed(e) });
+            // from here, not from the window: one that is hidden behind others isn't drawn and would never get to it
+            if done.is_ok() && own::reopen(&at, &new.version).is_ok() { own::quit() }
+            say(match done { Ok(()) => Mine::Failed("Updated. Quit the app and open it again".into()), Err(_) if stop.load(Relaxed) => Mine::Idle, Err(e) => Mine::Failed(e) });
         });
     }
     fn update(&mut self, v: Vec<usize>, ctx: &egui::Context) {
@@ -203,19 +208,16 @@ impl App {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 // a list from before the tools changed is of no use
-                Ev::Found(c) => if c.len() == tools().len() { (self.copies, self.scanned) = (c, true) },
+                Ev::Found(t, c) => if std::ptr::eq(t, tools()) { (self.copies, self.scanned) = (c, true) },
                 Ev::List(l, now) => self.ask(l, now, ctx),
                 Ev::Picture(slug) => { self.shots.remove(slug); }
-                Ev::Own(r) => self.own = r,
-                Ev::Mine(Mine::Reopen) => match own::reopen(&self.at, self.own.as_ref().map_or("", |r| &r.version)) {
-                    Ok(()) => { self.mine = Mine::Reopen; ctx.send_viewport_cmd(egui::ViewportCommand::Close) }
-                    Err(_) => self.mine = Mine::Failed("Updated. Quit the app and open it again".into()),
-                },
+                Ev::Own(r) => if !self.busy() { self.own = r },
+                Ev::Started(n) => self.note = Some(n),
                 Ev::Mine(m) => self.mine = m,
                 Ev::Releases(i, r) => {
                     self.asking = self.asking.saturating_sub(1);
                     match r { Ok(v) => self.out[i] = v, Err(e) => self.trouble = Some(e) }
-                    if self.asking == 0 && self.trouble.is_none() { self.checked = Some((Instant::now(), clock())) }
+                    if self.asking == 0 && self.trouble.is_none() { self.checked = Some(clock()) }
                 }
                 Ev::Run(Msg::Step(i, s)) => { if s == Step::Done { self.look(ctx) } self.steps.insert(i, s); }
                 Ev::Run(Msg::Password) => self.password = true,
@@ -227,8 +229,14 @@ impl App {
                 }
             }
         }
-        // coming back to the window after an hour looks again
-        if ctx.input(|i| i.focused) && self.checked.as_ref().is_some_and(|c| c.0.elapsed().as_secs() > 3600) { self.check(ctx, false) }
+        // coming back to the window after an hour asks again, sooner when the last try failed. Every time, it looks at what is
+        // installed: a plugin may have been updated without this app.
+        let front = ctx.input(|i| i.focused);
+        if front && self.asking == 0 && !self.running && !self.busy() {
+            let wait = if self.trouble.is_some() { 300 } else { 3700 };
+            if self.tried.is_some_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > wait)) { self.check(ctx, false) } else if !self.front { self.look(ctx) }
+        }
+        self.front = front;
     }
 
     // ---- drawing ----
@@ -247,7 +255,7 @@ impl App {
     fn again(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let busy = self.asking > 0;
-        let s = if busy { "Checking…".to_string() } else if let Some(t) = &self.trouble { t.clone() } else { self.checked.as_ref().map(|c| format!("Checked {}", c.1)).unwrap_or_default() };
+        let s = if busy { "Checking…".to_string() } else if let Some(t) = &self.trouble { t.clone() } else { self.checked.as_ref().map(|c| format!("Checked {c}")).unwrap_or_default() };
         let g = ui.painter().layout_no_wrap(s, font("g5", 13.0), Color32::PLACEHOLDER);
         let r = Rect::from_min_max(pos2(849.0 - g.size().x, BAR - g.size().y / 2.0), pos2(872.0, BAR + g.size().y / 2.0));
         let hit = ui.interact(r.expand(7.0), Id::unique("again"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Check again");
@@ -288,7 +296,8 @@ impl App {
         if let Some(n) = self.note.clone() {
             let r = Rect::from_min_size(pos2(28.0, y), vec2(844.0, 36.0));
             p.rect_filled(r, 8.0, hex(0x40331a));
-            p.text(pos2(42.0, y + 18.0), Align2::LEFT_CENTER, n, font("g5", 14.0), hex(0xffdf9a));
+            let g = elide(&p, &n, font("g5", 14.0), hex(0xffdf9a), 770.0);
+            p.galley(pos2(42.0, y + 18.0 - g.size().y / 2.0), g, hex(0xffdf9a));
             if link(ui, pos2(858.0, y + 18.0), Align2::RIGHT_CENTER, "OK", font("g7", 14.0), hex(0xffdf9a), false).clicked() { self.note = None }
             y += 44.0;
         }
@@ -331,7 +340,7 @@ impl App {
             let place = |n: usize| Rect::from_min_size(o + vec2(28.0 + (n % cols) as f32 * (w + 20.0), head + (n / cols) as f32 * pitch), vec2(w, h));
             if calm {
                 let unknown = (0..tools().len()).any(|i| self.have(i).is_some() && self.newest(i).is_none());
-                p.text(o + vec2(28.0, 26.0), Align2::LEFT_CENTER, if unknown { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", 30.0), INK);
+                p.text(o + vec2(28.0, 26.0), Align2::LEFT_CENTER, if self.copies.iter().all(|c| c.is_empty()) { "Nothing installed yet" } else if unknown || self.trouble.is_some() { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", 30.0), INK);
                 for (n, &i) in rest.iter().enumerate() { self.quiet(ui, i, place(n), &mut go, &mut open) }
                 return;
             }
@@ -372,7 +381,9 @@ impl App {
             let now = self.jobs.iter().filter(|i| matches!(self.steps.get(i), Some(Step::Ready | Step::Loading(_) | Step::Failed(_)))).count().max(1);
             number(now.to_string());
             line(105.0, &format!("of {},", self.jobs.len()), &self.jobs.iter().find_map(|i| match self.steps.get(i) { Some(Step::Loading(n)) => Some(format!("{} of {} MB", mb(*n), mb(self.size(&[*i])))), _ => None }).unwrap_or_else(|| "almost there".into()));
-            if button(ui, b, "Stop", false, 16.0, Id::unique("stop")).clicked() { self.stop.store(true, Relaxed) }
+            // an install that has begun is not cut off
+            let more = self.jobs.iter().any(|i| matches!(self.steps.get(i), Some(Step::Waiting | Step::Loading(_) | Step::Ready)));
+            if more && button(ui, b, "Stop", false, 16.0, Id::unique("stop")).clicked() { self.stop.store(true, Relaxed) }
         } else if todo.is_empty() {
             tick(&p, pos2(r.left() + 30.0 * k, r.top() + 44.0 * k), 6.0 * k, INK);
             line(105.0, "Everything is up to date", "");
@@ -508,7 +519,7 @@ impl App {
 
         // the one thing to do here
         let b = Rect::from_min_size(pos2(28.0, 464.0 + more), vec2(844.0, 46.0));
-        let say = |s: String| { p.rect_stroke(b, 10.0, Stroke::new(1.5, LINE), StrokeKind::Inside); p.text(b.center(), Align2::CENTER_CENTER, s, font("g5", 15.0), INK); };
+        let say = |s: String| { p.rect_stroke(b, 10.0, Stroke::new(1.5, LINE), StrokeKind::Inside); let g = elide(&p, &s, font("g5", 15.0), INK, b.width() - 40.0); p.galley(b.center() - g.size() / 2.0, g, INK); };
         match step {
             Some(Step::Loading(n)) => {
                 let all = self.size(&[i]).max(1);
@@ -520,7 +531,7 @@ impl App {
                 if link(ui, pos2(b.right() - 22.0, b.center().y), Align2::RIGHT_CENTER, "Stop", font("g7", 15.0), if cut.width() > 800.0 { ROOM } else { INK }, false).clicked() { self.stop.store(true, Relaxed) }
             }
             Some(Step::Done) => say(self.note.clone().unwrap_or_else(|| format!("{} is installed", new.version))),
-            Some(Step::Ready) => say("Downloaded, waiting for the others".into()),
+            Some(Step::Ready) => say(if self.jobs.len() > 1 { "Downloaded, waiting for the others" } else { "Downloaded" }.into()),
             Some(Step::Installing) => say("Installing. macOS asks for your password once".into()),
             Some(Step::Waiting) if self.running => say("Waiting for its turn".into()),
             _ if self.running => say("Another update is running".into()),
@@ -671,6 +682,8 @@ fn script(s: &str) -> Vec<(u32, egui::Event)> {
 }
 
 fn main() -> eframe::Result {
+    // the copy that updates to this one asks first (install::answers)
+    if std::env::args().nth(1).as_deref() == Some("--version") { println!("{}", own::VERSION); return Ok(()) }
     // an empty icon keeps the app's own in the Dock; without it eframe puts egui's there
     let vp = egui::ViewportBuilder::default().with_title("SpaceKidLabs").with_icon(egui::IconData::default()).with_inner_size([W, last_height(&Places::new())]).with_resizable(false).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     eframe::run_native("SpaceKidLabs", eframe::NativeOptions { viewport: vp, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc)))))

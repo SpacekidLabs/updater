@@ -22,6 +22,7 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
     let say = |m| { let _ = tx.send(m); wake() };
     let dir = p.support().join("downloads");
     let _ = fs::create_dir_all(&dir);
+    tidy(&dir);
     let mut ready: Vec<(&Job, PathBuf, String)> = vec![];
     for j in &jobs {
         if stop.load(Relaxed) { break }
@@ -42,7 +43,7 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
     }
     let pkgs: Vec<_> = ready.iter().filter(|r| !tools()[r.0.tool].app).collect();
     let mut end = None;
-    if !pkgs.is_empty() {
+    if !pkgs.is_empty() && !stop.load(Relaxed) {
         for r in &pkgs { say(Msg::Step(r.0.tool, Step::Installing)) }
         say(Msg::Password);
         let script = script(&p, &pkgs.iter().map(|r| (tools()[r.0.tool].slug, r.1.as_path(), r.2.as_str())).collect::<Vec<_>>());
@@ -55,7 +56,7 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
                 if said && scan::have(&copies) == Some(r.0.version.as_str()) { done.push(r.0.tool); say(Msg::Step(r.0.tool, Step::Done)) }
                 else { say(Msg::Step(r.0.tool, Step::Failed(if said { "An older copy is still there".into() } else { "The installer stopped".into() }))) }
             },
-            Err(e) => { end = Some(e); for r in &pkgs { say(Msg::Step(r.0.tool, Step::Waiting)) } }
+            Err(e) => { end = Some(if done.is_empty() { format!("Nothing was installed: {e}") } else { format!("The plugins were not installed: {e}") }); for r in &pkgs { say(Msg::Step(r.0.tool, Step::Waiting)) } }
         }
     }
     for r in &ready { if done.contains(&r.0.tool) { let _ = fs::remove_file(&r.1); } }
@@ -67,6 +68,13 @@ pub fn run(p: Places, jobs: Vec<Job>, stop: Arc<AtomicBool>, tx: Sender<Msg>, wa
     say(Msg::End(end));
 }
 
+/// Downloads that were never installed don't stay for ever.
+pub(crate) fn tidy(dir: &Path) {
+    for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok()).is_some_and(|e| e.as_secs() > 7 * 86400) { let _ = fs::remove_file(f.path()); }
+    }
+}
+
 fn sha256(f: &Path) -> Option<String> { String::from_utf8_lossy(&Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(f).output().ok()?.stdout).split_whitespace().next().map(str::to_string) }
 
 pub(crate) fn download(dir: &Path, f: &File, stop: &AtomicBool, said: impl Fn(u64)) -> Result<PathBuf, String> {
@@ -74,7 +82,7 @@ pub(crate) fn download(dir: &Path, f: &File, stop: &AtomicBool, said: impl Fn(u6
     if f.sha256.is_some() && sha256(&to) == f.sha256 { said(f.size); return Ok(to) }
     let part = to.with_extension("part");
     let _ = fs::remove_file(&part);
-    let mut c = Command::new("/usr/bin/curl").args(["-sSfL", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", "updater", "-o"]).arg(&part).arg(&f.url).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    let mut c = Command::new("/usr/bin/curl").args(["-q", "-sSfL", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "-A", "updater", "-o"]).arg(&part).arg(&f.url).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let ok = loop {
         if stop.load(Relaxed) { let _ = c.kill(); let _ = c.wait(); let _ = fs::remove_file(&part); return Err("Stopped".into()) }
         if let Some(s) = c.try_wait().map_err(|e| e.to_string())? { break s.success() }
@@ -122,7 +130,7 @@ fn as_admin(p: &Places, script: &str) -> Result<String, String> {
     }.map_err(|e| e.to_string())?;
     if out.status.success() { return Ok(String::from_utf8_lossy(&out.stdout).into_owned()) }
     let e = String::from_utf8_lossy(&out.stderr);
-    Err(if e.contains("-128") { "Nothing was installed: the password was cancelled.".into() } else { "Nothing was installed: macOS did not allow it.".into() })
+    Err(if e.contains("-128") { "the password was cancelled.".into() } else { "macOS did not allow it.".into() })
 }
 
 fn install_app(p: &Places, t: &Tool, dmg: &Path) -> Result<(), String> {
@@ -141,6 +149,9 @@ pub(crate) fn swap(p: &Places, t: &Tool, dmg: &Path, to: &Path, own: Option<(&st
     let _ = fs::create_dir_all(&at);
     let sh = |c: &str, a: &[&std::ffi::OsStr]| Command::new(c).args(a).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     let o = |s: &'static str| std::ffi::OsStr::new(s);
+    // one left open by a run that was cut off is in the way
+    let dev = |f: &Path| { use std::os::unix::fs::MetadataExt; fs::metadata(f).map(|m| m.dev()).ok() };
+    if dev(&at) != dev(&p.support()) { sh("/usr/bin/hdiutil", &[o("detach"), o("-force"), at.as_os_str()]); }
     if !sh("/usr/bin/hdiutil", &[o("attach"), o("-nobrowse"), o("-readonly"), o("-mountpoint"), at.as_os_str(), dmg.as_os_str()]) { return Err("The download could not be opened".into()) }
     let r = (|| {
         let from = at.join(format!("{}.app", t.file));
@@ -151,6 +162,8 @@ pub(crate) fn swap(p: &Places, t: &Tool, dmg: &Path, to: &Path, own: Option<(&st
         let clear = |f: &Path| match fs::remove_dir_all(f) { Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()), _ => Ok(()) };
         clear(&new)?; clear(&old)?;
         if !sh("/usr/bin/ditto", &[from.as_os_str(), new.as_os_str()]) { let _ = clear(&new); return Err("Could not write to Applications".into()) }
+        // this app only makes way for one that runs here; it also lets macOS do its first look at the new one now, not after the swap
+        if let Some((want, _)) = own && !answers(&new.join("Contents/MacOS/updater"), want) { let _ = clear(&new); return Err("The new version doesn't run on this Mac".into()) }
         if !to.exists() { return fs::rename(&new, to).map_err(|e| e.to_string()) }
         // both change places in one go, so there is always an app; a disk that can't do that gets two steps
         if exchange(&new, to) { let _ = fs::rename(&new, &old); } else {
@@ -162,6 +175,19 @@ pub(crate) fn swap(p: &Places, t: &Tool, dmg: &Path, to: &Path, own: Option<(&st
     })();
     sh("/usr/bin/hdiutil", &[o("detach"), o("-force"), at.as_os_str()]);
     r
+}
+/// Asks a copy of this app for its version (`main` answers `--version`), and gives it a minute.
+fn answers(bin: &Path, want: &str) -> bool {
+    let Ok(mut c) = Command::new(bin).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+    for _ in 0..600 {
+        match c.try_wait() {
+            Ok(Some(s)) => { let mut o = String::new(); let _ = c.stdout.take().map(|mut p| io::Read::read_to_string(&mut p, &mut o)); return s.success() && o.trim() == want }
+            Ok(None) => sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = (c.kill(), c.wait());
+    false
 }
 #[cfg(target_os = "macos")]
 fn exchange(a: &Path, b: &Path) -> bool {

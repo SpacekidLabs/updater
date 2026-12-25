@@ -2,7 +2,7 @@
 //! so the app also opens without a connection.
 use crate::{Places, catalog::{self, ME, Tool, tools}, cmp};
 use serde::Deserialize;
-use std::{collections::HashMap, fs, path::PathBuf, process::Command};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, process::Command};
 
 #[derive(Clone, Debug)]
 pub struct Release { pub version: String, pub date: String, pub notes: String, pub file: Option<File> }
@@ -31,6 +31,25 @@ pub fn parse(json: &[u8], t: &Tool) -> Option<Vec<Release>> {
 fn kept(p: &Places, t: &Tool) -> PathBuf { p.support().join(format!("releases/{}.json", t.repo)) }
 pub fn cached(p: &Places, t: &Tool) -> Vec<Release> { fs::read(kept(p, t)).ok().and_then(|j| parse(&j, t)).unwrap_or_default() }
 
+/// `-q`: the user's own .curlrc has no say here.
+fn curl(p: &Places) -> Command {
+    let mut c = Command::new("/usr/bin/curl");
+    c.args(["-q", "-sS", "-A", "updater"]);
+    if !p.test { c.args(["--proto", "=https"]); }
+    c
+}
+/// Gets `url` into `to` unless it is still what `tag` stands for. Gives back the status and, with a new file, its tag.
+/// By hand, because the curl of macOS 11 has no --etag-save.
+fn if_new(p: &Places, url: &str, tag: &Path, to: &Path, more: &[&str]) -> (String, Option<String>) {
+    let head = to.with_extension("head");
+    let mut c = curl(p);
+    if let Some(t) = fs::read_to_string(tag).ok().filter(|t| !t.trim().is_empty() && !t.trim().contains(char::is_control)) { c.arg("-H").arg(format!("If-None-Match: {}", t.trim())); }
+    let code = c.args(["-L", "-m", "20", "-w", "%{http_code}"]).args(more).arg("-D").arg(&head).arg("-o").arg(to).arg(url).stderr(std::process::Stdio::null()).output().map(|o| if o.status.success() { String::from_utf8_lossy(&o.stdout).trim().to_string() } else { String::new() }).unwrap_or_default();
+    let new = fs::read_to_string(&head).ok().and_then(|h| h.lines().rev().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.trim().to_string())));
+    let _ = fs::remove_file(&head);
+    (code, new)
+}
+
 /// An answer is good for an hour, or a minute when the user pressed "check again" (`now`).
 fn fresh(p: &Places, t: &Tool, now: bool) -> bool {
     let age = fs::metadata(kept(p, t)).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
@@ -44,9 +63,7 @@ pub fn ask_site(p: &Places, now: bool) -> Option<Option<Vec<Tool>>> {
     #[derive(Deserialize)]
     struct All { list: Option<serde_json::Value>, tools: HashMap<String, serde_json::Value> }
     if tools().iter().all(|t| fresh(p, t, now)) { return Some(None) }
-    let mut c = Command::new("/usr/bin/curl");
-    if !p.test { c.args(["--proto", "=https"]); }
-    let out = c.args(["-sSf", "-m", "20", "--max-filesize", "5000000", "--compressed", "-A", "updater"]).arg(format!("{}/api/updates", p.site)).output().ok()?;
+    let out = curl(p).args(["-f", "-m", "20", "--max-filesize", "5000000", "--compressed"]).arg(format!("{}/api/updates", p.site)).output().ok()?;
     if !out.status.success() || fs::create_dir_all(p.support().join("releases")).is_err() { return None }
     let all: All = serde_json::from_slice(&out.stdout).ok()?;
     let raw = all.list.and_then(|l| serde_json::to_vec(&l).ok());
@@ -70,14 +87,14 @@ pub fn pictures(p: &Places, new: impl Fn(&'static str)) {
     let dir = p.support().join("pictures");
     if fs::create_dir_all(&dir).is_err() { return }
     for t in tools() {
-        let (tag, tag_new, got) = (dir.join(format!("{}.etag", t.slug)), dir.join(format!("{}.etag.new", t.slug)), dir.join(format!("{}.new", t.slug)));
+        let (tag, got) = (dir.join(format!("{}.etag", t.slug)), dir.join(format!("{}.new", t.slug)));
         if !picture(p, t).exists() { let _ = fs::remove_file(&tag); }
-        let mut c = Command::new("/usr/bin/curl");
-        if !p.test { c.args(["--proto", "=https"]); }
-        let ok = c.args(["-sSf", "-m", "20", "--max-filesize", "4000000", "-A", "updater"]).arg("--etag-compare").arg(&tag).arg("--etag-save").arg(&tag_new).arg("-o").arg(&got).arg(format!("{}/tools/{}.webp", p.site, t.slug)).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-        // an empty file or none at all: not changed
-        if ok && let Some(j) = fs::read(&got).ok().and_then(|b| shrink(&b)) && fs::write(dir.join("part"), j).is_ok() && fs::rename(dir.join("part"), picture(p, t)).is_ok() { let _ = fs::rename(&tag_new, &tag); new(t.slug) }
-        let _ = (fs::remove_file(&got), fs::remove_file(&tag_new));
+        let (code, tag_new) = if_new(p, &format!("{}/tools/{}.webp", p.site, t.slug), &tag, &got, &["--max-filesize", "4000000"]);
+        if code == "200" && let Some(j) = fs::read(&got).ok().and_then(|b| shrink(&b)) && fs::write(dir.join("part"), j).is_ok() && fs::rename(dir.join("part"), picture(p, t)).is_ok() {
+            let _ = match tag_new { Some(t) => fs::write(&tag, t), None => fs::remove_file(&tag) };
+            new(t.slug)
+        }
+        let _ = fs::remove_file(&got);
     }
 }
 pub fn picture(p: &Places, t: &Tool) -> PathBuf { p.support().join(format!("pictures/{}.jpg", t.slug)) }
@@ -108,26 +125,20 @@ pub fn own(p: &Places, site: bool, now: bool) -> Vec<Release> { if site { cached
 pub fn fetch(p: &Places, t: &Tool, now: bool) -> Result<Vec<Release>, String> {
     let dir = p.support().join("releases");
     if fresh(p, t, now) { return Ok(cached(p, t)) }
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|_| "Can't write to your Library folder")?;
     let (keep, tag, new) = (dir.join(format!("{}.json", t.repo)), dir.join(format!("{}.etag", t.repo)), dir.join(format!("{}.new", t.repo)));
     if !keep.exists() { let _ = fs::remove_file(&tag); }
-    let mut c = Command::new("/usr/bin/curl");
-    c.args(["-sSL", "-m", "20", "-A", "updater", "-H", "Accept: application/vnd.github+json", "-w", "%{http_code}"]).arg("--etag-compare").arg(&tag).arg("-o").arg(&new);
-    // the tag is only kept with the answer it belongs to
-    let tag_new = dir.join(format!("{}.etag.new", t.repo));
-    c.arg("--etag-save").arg(&tag_new).arg(format!("https://api.github.com/repos/SpacekidLabs/{}/releases?per_page=60", t.repo));
-    let out = c.output().map_err(|e| e.to_string())?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (code, tag_new) = if_new(p, &format!("https://api.github.com/repos/SpacekidLabs/{}/releases?per_page=60", t.repo), &tag, &new, &["-H", "Accept: application/vnd.github+json"]);
     let r = match code.as_str() {
         "304" => { let _ = fs::File::options().append(true).open(&keep).and_then(|f| f.set_modified(std::time::SystemTime::now())); Ok(cached(p, t)) }
         "200" => match fs::read(&new).ok().and_then(|j| parse(&j, t)) {
-            Some(v) => { let _ = fs::rename(&new, &keep); let _ = fs::rename(&tag_new, &tag); Ok(v) }
+            Some(v) => { if fs::rename(&new, &keep).is_ok() { let _ = match tag_new { Some(t) => fs::write(&tag, t), None => fs::remove_file(&tag) }; } Ok(v) }
             None => Err("GitHub's answer could not be read".into()),
         },
         "403" | "429" => Err("Too many checks. Try again in an hour".into()),
         "" | "000" => Err("No connection. Try again".into()),
         c => Err(format!("GitHub answered {c}")),
     };
-    let _ = (fs::remove_file(&new), fs::remove_file(&tag_new));
+    let _ = fs::remove_file(&new);
     r
 }
