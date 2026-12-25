@@ -3,6 +3,7 @@ name = "updater"
 version = "0.0.1"
 edition = "2024"
 description = "Keeps the SpaceKidLabs plugins up to date."
+license = "GPL-3.0-or-later"
 publish = false
 
 [lib]
