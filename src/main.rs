@@ -1,8 +1,14 @@
-//! The window: the list of plugins, and one page per plugin with what changed.
+//! The window: the list of plugins, one page per plugin with what changed, the manuals (booklet.rs) and the messages (talk.rs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
 use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::SystemTime};
 use updater::{Places, catalog::{self, Tool, tools}, cmp, install::{self, Job, Msg, Step}, notes, own, releases::{self, Release}, scan::{self, Copy}};
+
+mod booklet;
+mod flip;
+mod mac;
+mod stay;
+mod talk;
 
 const W: f32 = 900.0;
 /// The least height: what the What's new page needs.
@@ -19,7 +25,7 @@ const fn hex(c: u32) -> Color32 { Color32::from_rgb((c >> 16) as u8, (c >> 8) as
 fn font(name: &str, size: f32) -> FontId { FontId::new(size, FontFamily::Name(name.into())) }
 fn mb(b: u64) -> String { let m = b as f64 / 1048576.0; if m < 99.95 { format!("{m:.1}") } else { format!("{m:.0}") } }
 
-enum Ev { Found(&'static [Tool], Vec<Vec<Copy>>), List(Option<Option<Vec<Tool>>>, bool), Releases(usize, Result<Vec<Release>, String>), Picture(&'static str), Run(Msg), Own(Option<Release>), Mine(Mine), Started(String) }
+enum Ev { Found(&'static [Tool], Vec<Vec<Copy>>), List(Option<Option<Vec<Tool>>>, bool), Releases(usize, Result<Vec<Release>, String>), Picture(&'static str), Run(Msg), Own(Option<Release>), Mine(Mine), Started(String), Books(updater::book::Books), Plate(&'static str, String, Option<egui::ColorImage>), Pdf(&'static str, Option<String>), Talk(talk::Got) }
 /// The app's own update.
 enum Mine { Idle, Loading(u64), Installing, Failed(String) }
 
@@ -29,9 +35,30 @@ struct App {
     steps: BTreeMap<usize, Step>, jobs: Vec<usize>, running: bool, password: bool, stop: Arc<AtomicBool>, note: Option<String>,
     skip: BTreeMap<String, String>, page: Option<usize>, was: HashMap<usize, String>,
     own: Option<Release>, mine: Mine, shots: HashMap<&'static str, TextureHandle>, mark: Vec<Pos2>, tall: f32,
+    /// The manuals, whether their page is showing, and the one that is open.
+    books: HashMap<String, Arc<updater::book::Book>>, manuals: bool, open: Option<booklet::Open>,
+    talk: talk::Talk, stay: stay::Stay,
+    /// In the menu bar the app only hides when its window is closed, unless it was told to quit; and it can start there.
+    quitting: bool, quiet: bool,
     frame: u32, script: Vec<(u32, egui::Event)>, shot: Option<(PathBuf, Vec<u32>)>,
 }
 
+fn shelf(b: updater::book::Books) -> HashMap<String, Arc<updater::book::Book>> { b.into_iter().map(|(s, b)| (s, Arc::new(b))).collect() }
+/// Space Grotesk and Space Mono, then egui's own, then macOS's symbols for what the manuals use (↔ ⌫).
+fn fonts() -> egui::FontDefinitions {
+    let mut f = egui::FontDefinitions::default();
+    for (n, b) in [("g5", &include_bytes!("../assets/fonts/grotesk-500.ttf")[..]), ("g7", include_bytes!("../assets/fonts/grotesk-700.ttf")), ("mono", include_bytes!("../assets/fonts/SpaceMono.ttf"))] {
+        f.font_data.insert(n.into(), Arc::new(egui::FontData::from_static(b)));
+        let mut v = vec![n.to_string()];
+        v.extend(f.families[&FontFamily::Proportional].clone());
+        f.families.insert(FontFamily::Name(n.into()), v);
+    }
+    if let Ok(b) = std::fs::read("/System/Library/Fonts/Apple Symbols.ttf") {
+        f.font_data.insert("symbols".into(), Arc::new(egui::FontData::from_owned(b)));
+        for v in f.families.values_mut() { v.push("symbols".into()) }
+    }
+    f
+}
 fn clock() -> String { String::from_utf8_lossy(&std::process::Command::new("/bin/date").arg("+%H:%M").output().map(|o| o.stdout).unwrap_or_default()).trim().to_string() }
 fn picture(ctx: &egui::Context, name: String, jpg: &[u8]) -> Option<TextureHandle> {
     let im = image::load_from_memory_with_format(jpg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
@@ -92,14 +119,7 @@ impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         #[cfg(target_os = "macos")]
         tall_bar(cc);
-        let mut f = egui::FontDefinitions::default();
-        for (n, b) in [("g5", &include_bytes!("../assets/fonts/grotesk-500.ttf")[..]), ("g7", include_bytes!("../assets/fonts/grotesk-700.ttf")), ("mono", include_bytes!("../assets/fonts/SpaceMono.ttf"))] {
-            f.font_data.insert(n.into(), Arc::new(egui::FontData::from_static(b)));
-            let mut v = vec![n.to_string()];
-            v.extend(f.families[&FontFamily::Proportional].clone());
-            f.families.insert(FontFamily::Name(n.into()), v);
-        }
-        cc.egui_ctx.set_fonts(f);
+        cc.egui_ctx.set_fonts(fonts());
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mark = include_str!("../assets/mark.svg").split(" d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("").split(['M', 'L', 'Z']).filter_map(|p| { let mut n = p.split_whitespace().filter_map(|x| x.parse().ok()); Some(pos2(n.next()?, n.next()?)) }).collect();
         let at = Places::new();
@@ -110,10 +130,14 @@ impl App {
             out: tools().iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; tools().len()], asking: 0, scanned: false, trouble: None, checked: None, tried: None, front: true,
             steps: BTreeMap::new(), jobs: vec![], running: false, password: false, stop: Arc::default(), note: None,
             skip: std::fs::read(at.support().join("skipped.json")).ok().and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default(), page: None, was: HashMap::new(),
-            own: None, mine: Mine::Idle, shots: HashMap::new(), mark, tall: last_height(&at), at, tx, rx,
-            frame: 0, script: env("UPDATER_SCRIPT").map(|s| script(&s)).unwrap_or_default(), shot: env("UPDATER_SHOT").map(|p| (p.into(), env("UPDATER_FRAMES").unwrap_or("120".into()).split(',').filter_map(|n| n.parse().ok()).collect())),
+            own: None, mine: Mine::Idle, shots: HashMap::new(), mark, tall: last_height(&at), books: shelf(updater::book::kept(&at)), manuals: false, open: None, talk: talk::Talk::load(&at), stay: stay::Stay::load(&at), at, tx, rx,
+            quitting: false, quiet: false, frame: 0, script: env("UPDATER_SCRIPT").map(|s| script(&s)).unwrap_or_default(), shot: env("UPDATER_SHOT").map(|p| (p.into(), env("UPDATER_FRAMES").unwrap_or("120".into()).split(',').filter_map(|n| n.parse().ok()).collect())),
         };
+        mac::start(&cc.egui_ctx);
+        a.stay_start();
+        if a.at.test { let ctx = cc.egui_ctx.clone(); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_millis(500)); ctx.request_repaint() }); }
         a.check(&cc.egui_ctx, false);
+        a.talk_tick(&cc.egui_ctx);
         // a window that opens behind others isn't drawn, but it runs
         let (at, tx, ctx) = (a.at.clone(), a.tx.clone(), cc.egui_ctx.clone());
         std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(3)); if let Some(n) = own::started(&at) { let _ = tx.send(Ev::Started(n)); ctx.request_repaint() } });
@@ -154,6 +178,7 @@ impl App {
         let go = |f: Box<dyn FnOnce(&Places, &dyn Fn(Ev)) + Send>| { let (at, tx, ctx) = (self.at.clone(), self.tx.clone(), ctx.clone()); std::thread::spawn(move || f(&at, &|e| { let _ = tx.send(e); ctx.request_repaint() })); };
         for (i, t) in tools().iter().enumerate() { go(Box::new(move |at, say| say(Ev::Releases(i, releases::fetch(at, t, now))))) }
         if own::bundle(&self.at).is_some() { go(Box::new(move |at, say| say(Ev::Own(own::newer(&releases::own(at, site, now)).cloned())))) }
+        go(Box::new(|at, say| if let Some(b) = updater::book::ask(at) { say(Ev::Books(b)) }));
         if news { go(Box::new(|at, say| releases::pictures(at, |s| say(Ev::Picture(s))))) }
     }
     /// Another list than before: what is known of each tool moves to its new place.
@@ -169,6 +194,7 @@ impl App {
         self.was = std::mem::take(&mut self.was).into_iter().filter_map(|(i, s)| Some((to(i)?, s))).collect();
         self.jobs.clear();
         self.page = self.page.and_then(to);
+        self.talk.back = self.talk.back.and_then(to);
     }
     fn busy(&self) -> bool { !matches!(self.mine, Mine::Idle | Mine::Failed(_)) }
     /// Updates the app itself, then quits and opens the new one.
@@ -213,7 +239,12 @@ impl App {
                 Ev::Picture(slug) => { self.shots.remove(slug); }
                 Ev::Own(r) => if !self.busy() { self.own = r },
                 Ev::Started(n) => self.note = Some(n),
+                // an open one stays as it is
+                Ev::Books(b) => self.books = shelf(b),
+                Ev::Plate(slug, name, im) => self.plate(ctx, slug, name, im),
+                Ev::Pdf(slug, e) => if let Some(o) = self.open.as_mut().filter(|o| o.slug == slug) { o.pdf = e.map_or(booklet::Pdf::Saved, booklet::Pdf::Failed) },
                 Ev::Mine(m) => self.mine = m,
+                Ev::Talk(g) => self.talk_got(ctx, g),
                 Ev::Releases(i, r) => {
                     self.asking = self.asking.saturating_sub(1);
                     match r { Ok(v) => self.out[i] = v, Err(e) => self.trouble = Some(e) }
@@ -236,6 +267,10 @@ impl App {
             let wait = if self.trouble.is_some() { 300 } else { 3700 };
             if self.tried.is_some_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > wait)) { self.check(ctx, false) } else if !self.front { self.look(ctx) }
         }
+        // and whether a plugin took its program down meanwhile
+        if front && (!self.front || self.frame == 2) { self.find_crash(ctx) }
+        if (front || self.talk.owner()) && !self.busy() { self.talk_tick(ctx) }
+        if !front && self.front { self.talk.keep_draft(&self.at) }
         self.front = front;
     }
 
@@ -289,6 +324,7 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(area, 0.0, ROOM);
         self.header(ui, INK);
+        self.tabs(ui);
         self.again(ui);
         if !self.scanned || (self.asking > 0 && self.out.iter().all(|r| r.is_empty())) { p.text(area.center(), Align2::CENTER_CENTER, "Checking…", font("g7", 24.0), DIM); return }
 
@@ -314,6 +350,7 @@ impl App {
             if !self.running && button(ui, b, s, true, 13.0, Id::unique("own")).clicked() { self.update_own(&ctx) }
             y += 52.0;
         }
+        if !self.running { y += self.crash_note(ui, y) }
         let top = if y > 58.0 { y + 8.0 } else { 62.0 };
         // what waits stands in big windows with the summary after them; the rest goes in a strip below. With nothing waiting the rest gets the big windows.
         let rest: Vec<usize> = (0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_some()).chain((0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_none())).collect();
@@ -340,6 +377,8 @@ impl App {
             let place = |n: usize| Rect::from_min_size(o + vec2(28.0 + (n % cols) as f32 * (w + 20.0), head + (n / cols) as f32 * pitch), vec2(w, h));
             if calm {
                 let unknown = (0..tools().len()).any(|i| self.have(i).is_some() && self.newest(i).is_none());
+                // for whoever said no, or never closes the window but quits
+                if !self.stays() && self.copies.iter().any(|c| !c.is_empty()) && link(ui, o + vec2(872.0, 28.0), Align2::RIGHT_CENTER, "Tell me about updates", font("g5", 14.0), DIM, true).clicked() { self.ask_stay() }
                 p.text(o + vec2(28.0, 26.0), Align2::LEFT_CENTER, if self.copies.iter().all(|c| c.is_empty()) { "Nothing installed yet" } else if unknown || self.trouble.is_some() { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", 30.0), INK);
                 for (n, &i) in rest.iter().enumerate() { self.quiet(ui, i, place(n), &mut go, &mut open) }
                 return;
@@ -481,11 +520,12 @@ impl App {
         let place = line.iter().position(|x| *x == i);
         if let Some(n) = place { p.text(pos2(872.0, BAR), Align2::RIGHT_CENTER, format!("{} of {}", n + 1, line.len()), font("g5", 13.0), DIM); }
         chevron(&p, pos2(106.0, BAR), INK);
-        if link(ui, pos2(116.0, BAR), Align2::LEFT_CENTER, "All plugins", font("g7", 13.0), INK, false).clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) { self.page = None }
+        if link(ui, pos2(116.0, BAR), Align2::LEFT_CENTER, if self.talk.show { "Messages" } else { "All plugins" }, font("g7", 13.0), INK, false).clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) { self.page = None }
         if let Some(n) = place { for (k, d) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, line.len() - 1)] { if ctx.input(|i| i.key_pressed(k)) { self.page = Some(line[(n + d) % line.len()]) } } }
 
         // a taller window gives the picture and the notes more room; the buttons stay at the bottom
-        let more = (area.height() - LOW).max(0.0);
+        // the row of the others needs the room below, so the line about problems goes between it and the buttons
+        let more = (area.height() - LOW).max(0.0) - if line.len() > 1 { 16.0 } else { 0.0 };
         let tex = self.picture_of(&ctx, i);
         let s = tex.size_vec2();
         let shot = Rect::from_min_size(pos2(28.0, 82.0), s * (560.0 / s.x).min((336.0 + more) / s.y));
@@ -518,7 +558,14 @@ impl App {
         p.add(fade(Rect::from_min_max(pos2(610.0, 430.0 + more), pos2(880.0, 451.0 + more)), ROOM));
 
         // the one thing to do here
-        let b = Rect::from_min_size(pos2(28.0, 464.0 + more), vec2(844.0, 46.0));
+        let mut b = Rect::from_min_size(pos2(28.0, 464.0 + more), vec2(844.0, 46.0));
+        // and the manual, always at the right end; it is the light one when there is nothing to install
+        if self.books.contains_key(t.slug) {
+            let w = p.layout_no_wrap("Read the manual".into(), font("g7", 15.0), INK).size().x + 48.0;
+            let idle = !self.running && self.have(i).is_some() && !self.behind(i);
+            if button(ui, Rect::from_min_max(pos2(b.right() - w, b.top()), b.max), "Read the manual", idle, 15.0, Id::unique("manual")).clicked() { self.open_book(&ctx, i) }
+            b.max.x -= w + 12.0;
+        }
         let say = |s: String| { p.rect_stroke(b, 10.0, Stroke::new(1.5, LINE), StrokeKind::Inside); let g = elide(&p, &s, font("g5", 15.0), INK, b.width() - 40.0); p.galley(b.center() - g.size() / 2.0, g, INK); };
         match step {
             Some(Step::Loading(n)) => {
@@ -528,7 +575,7 @@ impl App {
                 p.with_clip_rect(cut).rect_filled(b, 10.0, light);
                 let s = format!("{} of {} MB", mb(n), mb(all));
                 for (r, c) in [(Rect::from_min_max(pos2(cut.right(), b.top()), b.max), INK), (cut, ROOM)] { p.with_clip_rect(r).text(pos2(b.left() + 22.0, b.center().y), Align2::LEFT_CENTER, &s, font("g7", 15.0), c); }
-                if link(ui, pos2(b.right() - 22.0, b.center().y), Align2::RIGHT_CENTER, "Stop", font("g7", 15.0), if cut.width() > 800.0 { ROOM } else { INK }, false).clicked() { self.stop.store(true, Relaxed) }
+                if link(ui, pos2(b.right() - 22.0, b.center().y), Align2::RIGHT_CENTER, "Stop", font("g7", 15.0), if cut.width() > b.width() - 44.0 { ROOM } else { INK }, false).clicked() { self.stop.store(true, Relaxed) }
             }
             Some(Step::Done) => say(self.note.clone().unwrap_or_else(|| format!("{} is installed", new.version))),
             Some(Step::Ready) => say(if self.jobs.len() > 1 { "Downloaded, waiting for the others" } else { "Downloaded" }.into()),
@@ -549,11 +596,26 @@ impl App {
                 if let Some(Step::Failed(e)) = s { p.text(pos2(b.left(), b.bottom() + 14.0), Align2::LEFT_CENTER, e, font("g5", 13.0), RED); }
             }
         }
+        // something wrong, or missing
+        let (q, a, b2) = ("Something wrong with", "Report a problem", "Ask for something");
+        let low = matches!(self.steps.get(&i), Some(Step::Failed(_)));
+        let go = if line.len() > 1 {
+            let y = b.bottom() + if low { 31.0 } else { 23.0 };
+            let x = p.text(pos2(28.0, y), Align2::LEFT_CENTER, format!("{q} {}, or missing?", t.name), font("g7", 13.5), INK).right() + 16.0;
+            let r = link(ui, pos2(x, y), Align2::LEFT_CENTER, a, font("g5", 13.5), INK, true);
+            (r.clicked(), link(ui, pos2(r.rect.right() + 10.0, y), Align2::LEFT_CENTER, b2, font("g5", 13.5), INK, true).clicked())
+        } else {
+            let y = b.bottom() + if low { 57.0 } else { 49.0 };
+            p.text(pos2(28.0, y), Align2::LEFT_CENTER, format!("{q} {}, or missing?", t.name), font("g7", 17.0), INK);
+            let r = link(ui, pos2(28.0, y + 29.0), Align2::LEFT_CENTER, a, font("g5", 15.0), INK, true);
+            (r.clicked(), link(ui, pos2(r.rect.right() + 16.0, y + 29.0), Align2::LEFT_CENTER, b2, font("g5", 15.0), INK, true).clicked())
+        };
+        if go.0 || go.1 { self.write_to(&ctx, Some(i), go.1); return }
         // the others, five at a time
         if line.len() > 1 {
             let from = place.unwrap_or(0).saturating_sub(2).min(line.len().saturating_sub(5));
             for (n, &o) in line.iter().skip(from).take(5).enumerate() {
-                let r = Rect::from_min_size(pos2(28.0 + n as f32 * 171.5, 540.0 + more), vec2(158.0, 93.0));
+                let r = Rect::from_min_size(pos2(28.0 + n as f32 * 171.5, 556.0 + more), vec2(158.0, 93.0));
                 let hit = ui.interact(r, Id::unique(("tab", o)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tools()[o].name));
                 let on = o == i || hit.hovered();
@@ -636,16 +698,28 @@ fn window(p: &egui::Painter, t: &TextureHandle, r: Rect, round: f32, u: f32) {
 }
 
 impl eframe::App for App {
+    /// Runs before every picture of the window, and also while there is none because it is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // test input that also works while there is no window
+        if self.at.test && let Ok(c) = std::fs::read_to_string(self.at.root.join("press")) { let _ = std::fs::remove_file(self.at.root.join("press")); let _ = std::fs::write(self.at.root.join("pressed"), mac::press(c.trim())); }
+        for c in mac::take() { self.picked(ctx, c) }
+        self.events(ctx);
+        self.stay_tick(ctx);
+        mac::ask_before_quit(self.shot.is_none() && self.would_ask());
+        if ctx.input(|i| i.viewport().close_requested()) && self.shot.is_none() && !self.may_close() { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose) }
+        // started with the Mac: the window is there once it was drawn, and goes before anybody saw it
+        if self.quiet && self.frame > 1 { self.quiet = false; mac::away(); mac::unseen(false) }
+        if self.quiet { ctx.request_repaint() }
+    }
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         tall_bar(_frame);
         let ctx = ui.ctx().clone();
         self.frame += 1;
-        self.events(&ctx);
         let area = ctx.content_rect();
         // the window is up: an update of the app itself has worked
         if self.frame == 3 && let Some(n) = own::started(&self.at) { self.note = Some(n) }
-        if self.busy() { self.own_page(ui, area) } else { match self.page { Some(i) => self.whats_new(ui, area, i), None => self.list(ui, area) } }
+        if self.busy() { self.own_page(ui, area) } else if let Some(o) = self.open.take() { self.booklet(ui, area, o) } else if self.stay.asking { self.stay_page(ui, area) } else if self.zoomed(ui, area) {} else if self.talk.report { self.crash_page(ui, area) } else { match self.page { Some(i) => self.whats_new(ui, area, i), None if self.talk.show => self.letters(ui, area), None if self.manuals => self.covers(ui, area), None => self.list(ui, area) } }
         if self.running || self.busy() || self.frame < 4 { ctx.request_repaint_after(std::time::Duration::from_millis(100)) }
         if self.shot.is_some() || !self.script.is_empty() { ctx.request_repaint_after(std::time::Duration::from_millis(16)) }
         // test picture
@@ -659,14 +733,27 @@ impl eframe::App for App {
             })));
         }
     }
-    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let f = self.frame;
         self.script.retain(|(n, e)| { if *n <= f { raw.events.push(e.clone()) } *n > f });
+        // pictures that are pasted or dropped on a message
+        let to = self.slot();
+        self.talk.over = to.is_some() && !raw.hovered_files.is_empty();
+        let mut files: Vec<PathBuf> = std::mem::take(&mut raw.dropped_files).iter().map(|f| f.path().to_path_buf()).collect();
+        let Some(to) = to else { return };
+        let mut pasted = vec![];
+        raw.events.retain(|e| match e {
+            egui::Event::PasteImage(i) => { pasted.push(i.clone()); false }
+            egui::Event::Paste(_) => { let v = mac::copied(); let none = v.is_empty(); files.extend(v); none }
+            _ => true,
+        });
+        for i in pasted { self.add_pixels(ctx, &to, i) }
+        self.add_files(ctx, &to, files);
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { self.stop.store(true, Relaxed) }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) { self.stop.store(true, Relaxed); self.talk.keep_draft(&self.at) }
 }
 
-/// Test input: "FRAME click X Y; FRAME esc".
+/// Test input: "FRAME click X Y; FRAME move X Y; FRAME down X Y; FRAME up X Y; FRAME text some words; FRAME paste PICTURE; FRAME swipe DX; FRAME right; FRAME esc; FRAME enter".
 fn script(s: &str) -> Vec<(u32, egui::Event)> {
     let mut v = vec![];
     for l in s.split(';') {
@@ -674,7 +761,14 @@ fn script(s: &str) -> Vec<(u32, egui::Event)> {
         let (Some(f), n) = (w.first().and_then(|x| x.parse::<u32>().ok()), |i: usize| w.get(i).and_then(|x| x.parse::<f32>().ok()).unwrap_or(0.0)) else { continue };
         match w.get(1) {
             Some(&"click") => { let at = pos2(n(2), n(3)); let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }; v.extend([(f, egui::Event::PointerMoved(at)), (f + 2, b(true)), (f + 4, b(false))]) }
+            Some(w0 @ &("down" | "up")) => { let at = pos2(n(2), n(3)); v.extend([(f, egui::Event::PointerMoved(at)), (f, egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: *w0 == "down", modifiers: Default::default() })]) }
+            Some(&"swipe") => for k in 0..6 { v.push((f + k, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(n(2) / 6.0, 0.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() })) },
+            Some(&"text") => v.push((f, egui::Event::Text(w[2..].join(" ")))),
+            Some(&"enter") => for p in [true, false] { v.push((f + !p as u32, egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: p, repeat: false, modifiers: Default::default() })) },
             Some(&"esc") => for p in [true, false] { v.push((f + !p as u32, egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: p, repeat: false, modifiers: Default::default() })) },
+            Some(&"paste") => if let Ok(i) = image::open(w[2..].join(" ")) { let i = i.to_rgba8(); v.push((f, egui::Event::PasteImage(Arc::new(egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i))))) },
+            Some(&"move") => v.push((f, egui::Event::PointerMoved(pos2(n(2), n(3))))),
+            Some(&"right") => for p in [true, false] { v.push((f + !p as u32, egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: p, repeat: false, modifiers: Default::default() })) },
             _ => {}
         }
     }
@@ -686,5 +780,10 @@ fn main() -> eframe::Result {
     if std::env::args().nth(1).as_deref() == Some("--version") { println!("{}", own::VERSION); return Ok(()) }
     // an empty icon keeps the app's own in the Dock; without it eframe puts egui's there
     let vp = egui::ViewportBuilder::default().with_title("SpaceKidLabs").with_icon(egui::IconData::default()).with_inner_size([W, last_height(&Places::new())]).with_resizable(false).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
-    eframe::run_native("SpaceKidLabs", eframe::NativeOptions { viewport: vp, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    // with the Mac: only the menu bar. When nobody wants it there any more, there is nothing to do.
+    let quiet = std::env::args().any(|a| a == "--background");
+    if quiet && !stay::wanted(&Places::new()) { return Ok(()) }
+    let mut how = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    if quiet { use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS}; how.event_loop_builder = Some(Box::new(|b| { b.with_activation_policy(ActivationPolicy::Accessory).with_activate_ignoring_other_apps(false); })) }
+    eframe::run_native("SpaceKidLabs", how, Box::new(move |cc| { let mut a = App::new(cc); if quiet { a.quiet = true; mac::unseen(true) } Ok(Box::new(a)) }))
 }

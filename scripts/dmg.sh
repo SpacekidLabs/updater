@@ -20,7 +20,8 @@ if [ "$SKL_NO_NOTARIZE" != 1 ]; then
 fi
 ln -s /Applications "$T/Applications"
 rm -f "$DMG"
-hdiutil create -quiet -volname SpaceKidLabs -srcfolder "$T" -format UDZO "$DMG"
+# the version is in the disk's name: macOS guards an app it has seen at the same path before, and refused to make the image
+hdiutil create -quiet -volname "SpaceKidLabs $VERSION" -srcfolder "$T" -format UDZO "$DMG"
 codesign --force --timestamp --sign "Developer ID Application: yohai carmel (86824VTUD6)" "$DMG"
 if [ "$SKL_NO_NOTARIZE" = 1 ]; then echo "note: $DMG is NOT notarized: don't publish it" >&2; exit 0; fi
 apple "$DMG"

@@ -32,7 +32,7 @@ fn kept(p: &Places, t: &Tool) -> PathBuf { p.support().join(format!("releases/{}
 pub fn cached(p: &Places, t: &Tool) -> Vec<Release> { fs::read(kept(p, t)).ok().and_then(|j| parse(&j, t)).unwrap_or_default() }
 
 /// `-q`: the user's own .curlrc has no say here.
-fn curl(p: &Places) -> Command {
+pub(crate) fn curl(p: &Places) -> Command {
     let mut c = Command::new("/usr/bin/curl");
     c.args(["-q", "-sS", "-A", "updater"]);
     if !p.test { c.args(["--proto", "=https"]); }
@@ -40,7 +40,7 @@ fn curl(p: &Places) -> Command {
 }
 /// Gets `url` into `to` unless it is still what `tag` stands for. Gives back the status and, with a new file, its tag.
 /// By hand, because the curl of macOS 11 has no --etag-save.
-fn if_new(p: &Places, url: &str, tag: &Path, to: &Path, more: &[&str]) -> (String, Option<String>) {
+pub(crate) fn if_new(p: &Places, url: &str, tag: &Path, to: &Path, more: &[&str]) -> (String, Option<String>) {
     let head = to.with_extension("head");
     let mut c = curl(p);
     if let Some(t) = fs::read_to_string(tag).ok().filter(|t| !t.trim().is_empty() && !t.trim().contains(char::is_control)) { c.arg("-H").arg(format!("If-None-Match: {}", t.trim())); }

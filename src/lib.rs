@@ -1,8 +1,12 @@
 //! Everything but the window: which plugins are installed, what is out, and how an update gets in.
+pub mod book;
 pub mod catalog;
+pub mod crash;
 pub mod install;
+pub mod messages;
 pub mod notes;
 pub mod own;
+pub mod pictures;
 pub mod releases;
 pub mod scan;
 
