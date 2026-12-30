@@ -91,6 +91,9 @@ fn wrapped(p: &egui::Painter, s: &str, f: FontId, line: f32, c: Color32, w: f32,
     j.wrap = TextWrapping { max_width: w, max_rows: rows, break_anywhere: false, overflow_character: Some('…') };
     p.layout_job(j)
 }
+/// One row of what goes with a crash. All of it is shown: the last row can be longer than its line, and has room below and
+/// to the right.
+fn fact(p: &egui::Painter, s: &str, last: bool) -> Arc<egui::Galley> { let (w, rows) = if last { (748.0, usize::MAX) } else { (416.0, 1) }; wrapped(p, s, font("g5", 14.5), 20.0, INK, w, rows) }
 
 impl App {
     // ---- the site and this Mac ----
@@ -629,9 +632,7 @@ impl App {
         for (n, (k, v)) in c.facts.iter().enumerate() {
             let y = 338.0 + n as f32 * 32.0;
             p.text(pos2(28.0, y), Align2::LEFT_CENTER, *k, font("g5", 14.5), DIM);
-            // all of it is shown; only the last row can be longer than its line, and has room below
-            let g = wrapped(&p, v, font("g5", 14.5), 20.0, INK, 416.0, if n + 1 < c.facts.len() { 1 } else { 3 });
-            p.galley(pos2(124.0, y - 10.0), g, INK);
+            p.galley(pos2(124.0, y - 10.0), fact(&p, v, n + 1 == c.facts.len()), INK);
             if n + 1 < c.facts.len() { p.hline(28.0..=540.0, y + 16.0, Stroke::new(1.0, LINE)); }
         }
         p.text(pos2(588.0, 300.0), Align2::LEFT_CENTER, "Not in it", font("g7", 16.0), INK);
@@ -668,4 +669,24 @@ fn laid(v: &[Pic]) -> (Vec<Rect>, egui::Vec2) {
     }
     let size = out.iter().fold(egui::Vec2::ZERO, |a, r| a.max(r.max.to_vec2()));
     (out, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The longest list of places a crash can have is shown whole, and ends above the button, also in the lowest window.
+    #[test]
+    fn the_whole_report_is_shown() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::fonts());
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let code = format!("SIGABRT at {}, build 8956b5d4", ["dddddddd"; 32].join(" "));
+            let g = fact(ui.painter(), &code, true);
+            assert!(!g.elided && g.size().x <= 748.0, "{:?}", g.size());
+            // the sixth row starts at 488, the button at 46 above the window's lower margin
+            assert!(488.0 + g.size().y < crate::LOW - 28.0 - 46.0, "{:?}", g.size());
+            println!("{} lines, {:?}", g.rows.len(), g.size());
+        });
+    }
 }

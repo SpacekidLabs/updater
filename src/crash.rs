@@ -18,6 +18,9 @@ pub struct Crash {
 }
 /// Older ones aren't asked about.
 const DAYS: u64 = 7;
+/// How many places in the plugin's own code are sent. When a Rust plugin stops itself, the first eight or so are Rust's own
+/// panic code; the line that caused it comes after them.
+const PLACES: usize = 32;
 
 /// The newest crash after `seen`.
 pub fn newest(p: &Places, seen: u64) -> Option<Crash> {
@@ -67,7 +70,7 @@ pub fn parse(text: &str) -> Option<Crash> {
     let place = |k: &str| s(th, k).to_lowercase();
     let whole = format!("{} {}", place("name"), place("queue"));
     let part = if whole.contains("audio") || whole.contains("iothread") { format!("The audio part of {}", t.name) } else if whole.contains("main-thread") { format!("{}, on the main thread", t.name) } else { t.name.to_string() };
-    let at: Vec<String> = frames.iter().filter(|(i, _)| s(i, "uuid") == s(first, "uuid")).take(8).map(|(_, o)| format!("{o:x}")).collect();
+    let at: Vec<String> = frames.iter().filter(|(i, _)| s(i, "uuid") == s(first, "uuid")).take(PLACES).map(|(_, o)| format!("{o:x}")).collect();
     let signal = d.get("exception").map(|e| s(e, "signal")).filter(|x| !x.is_empty()).unwrap_or("Crash".into());
     let mac = d.get("osVersion").map(|o| s(o, "train")).unwrap_or_default();
     let clock = time.1.clone();
@@ -118,6 +121,24 @@ mod tests {
         let f = c.facts.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>();
         assert_eq!(f, ["Plugin: COIL 0.1.2, VST3", "Program: Ableton Live 12.2", "Mac: Mac14,2, macOS 26.1", "When: 26 Dec, 14:32, 41 minutes after it opened", "Where: The audio part of COIL", "Code: SIGSEGV at 908e0 ff, build 8956b5d4"]);
         assert!(!f.join(" ").contains(['/', '\\']));
+    }
+    /// A Rust plugin that stopped itself: macOS, then eleven places of Rust's own panic code, then the line that caused it.
+    #[test]
+    fn a_panic_shows_its_cause() {
+        let ours = |o: u64| format!(r#"{{"imageIndex":2,"imageOffset":{o}}}"#);
+        let mut at = vec![r#"{"imageIndex":0,"imageOffset":1}"#.to_string()];
+        at.extend((1..=11).map(|n| ours(0xa00000 + n)));
+        at.push(ours(0x7cafe));
+        // called by the DAW, over and over
+        for n in 0..100 { at.extend([r#"{"imageIndex":1,"imageOffset":3735928559}"#.to_string(), ours(0xb000000 + n)]) }
+        let c = parse(&report(LIVE, &at.join(","), r#""queue":"com.apple.main-thread""#)).unwrap();
+        let code = &c.facts.last().unwrap().1;
+        let sent: Vec<&str> = code.strip_prefix("SIGSEGV at ").unwrap().split(", build ").next().unwrap().split(' ').collect();
+        assert_eq!((sent.len(), sent[0], sent[11], sent[31]), (PLACES, "a00001", "7cafe", "b000013"));
+        // nothing of the DAW or of macOS, and the build is still there
+        assert!(!code.contains("deadbeef") && !sent.contains(&"1") && code.ends_with(", build 8956b5d4"));
+        // the site keeps 1500 characters of what goes with a message (LIMITS.facts in worker/app-messages.ts)
+        assert!(c.facts.iter().map(|(k, v)| k.len() + v.len() + 3).sum::<usize>() < 1000);
     }
     #[test]
     fn somebody_elses_crash_is_none_of_ours() {
