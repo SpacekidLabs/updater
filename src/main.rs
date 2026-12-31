@@ -2,8 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
 use std::{collections::{BTreeMap, HashMap}, path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}, mpsc}, time::SystemTime};
-use updater::{Places, catalog::{self, Tool, tools}, cmp, install::{self, Job, Msg, Step}, notes, own, releases::{self, Release}, scan::{self, Copy}};
+use updater::{Places, catalog::{self, Tool, tools}, cmp, install::{self, Job, Msg, Step}, news, notes, own, releases::{self, Release}, scan::{self, Copy}};
 
+mod banner;
 mod booklet;
 mod flip;
 mod mac;
@@ -33,7 +34,8 @@ struct App {
     at: Places, tx: mpsc::Sender<Ev>, rx: mpsc::Receiver<Ev>,
     copies: Vec<Vec<Copy>>, out: Vec<Vec<Release>>, asking: usize, scanned: bool, trouble: Option<String>, checked: Option<String>, tried: Option<SystemTime>, front: bool,
     steps: BTreeMap<usize, Step>, jobs: Vec<usize>, running: bool, password: bool, stop: Arc<AtomicBool>, note: Option<String>,
-    skip: BTreeMap<String, String>, page: Option<usize>, was: HashMap<usize, String>,
+    /// `closed`: the new plugin whose banner was put away.
+    skip: BTreeMap<String, String>, closed: String, page: Option<usize>, was: HashMap<usize, String>,
     own: Option<Release>, mine: Mine, shots: HashMap<&'static str, TextureHandle>, mark: Vec<Pos2>, tall: f32,
     /// The manuals, whether their page is showing, and the one that is open.
     books: HashMap<String, Arc<updater::book::Book>>, manuals: bool, open: Option<booklet::Open>,
@@ -129,7 +131,7 @@ impl App {
         let mut a = App {
             out: tools().iter().map(|t| releases::cached(&at, t)).collect(), copies: vec![vec![]; tools().len()], asking: 0, scanned: false, trouble: None, checked: None, tried: None, front: true,
             steps: BTreeMap::new(), jobs: vec![], running: false, password: false, stop: Arc::default(), note: None,
-            skip: std::fs::read(at.support().join("skipped.json")).ok().and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default(), page: None, was: HashMap::new(),
+            skip: std::fs::read(at.support().join("skipped.json")).ok().and_then(|j| serde_json::from_slice(&j).ok()).unwrap_or_default(), closed: news::closed(&at), page: None, was: HashMap::new(),
             own: None, mine: Mine::Idle, shots: HashMap::new(), mark, tall: last_height(&at), books: shelf(updater::book::kept(&at)), manuals: false, open: None, talk: talk::Talk::load(&at), stay: stay::Stay::load(&at), at, tx, rx,
             quitting: false, quiet: false, frame: 0, script: env("UPDATER_SCRIPT").map(|s| script(&s)).unwrap_or_default(), shot: env("UPDATER_SHOT").map(|p| (p.into(), env("UPDATER_FRAMES").unwrap_or("120".into()).split(',').filter_map(|n| n.parse().ok()).collect())),
         };
@@ -320,7 +322,12 @@ impl App {
 
     fn list(&mut self, ui: &mut Ui, area: Rect) {
         let ctx = ui.ctx().clone();
-        let (rows, todo) = (self.waiting(), self.todo());
+        // a new plugin has the banner; it is only in the list as well when there is an update for it
+        let new = self.new_one();
+        let alone = |i: &usize| new == Some(*i) && !self.behind(*i) && !self.was.contains_key(i);
+        let (mut rows, mut todo) = (self.waiting(), self.todo());
+        rows.retain(|i| !alone(i));
+        todo.retain(|i| !alone(i));
         let p = ui.painter().clone();
         p.rect_filled(area, 0.0, ROOM);
         self.header(ui, INK);
@@ -354,12 +361,14 @@ impl App {
         let top = if y > 58.0 { y + 8.0 } else { 62.0 };
         // what waits stands in big windows with the summary after them; the rest goes in a strip below. With nothing waiting the rest gets the big windows.
         let rest: Vec<usize> = (0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_some()).chain((0..tools().len()).filter(|i| !rows.contains(i) && self.have(*i).is_none())).collect();
+        let rest: Vec<usize> = rest.into_iter().filter(|i| new != Some(*i)).collect();
         let calm = rows.is_empty();
-        let cols = if calm || rows.len() > 5 { 4 } else { 3 };
-        let w = (844.0 - 20.0 * (cols as f32 - 1.0)) / cols as f32;
-        let (h, pitch) = ((w * 0.59).round(), (w * 0.59).round() + if calm { 54.0 } else { 72.0 });
-        let head = if calm { 66.0 } else { 0.0 };
-        let big = if calm { rest.len() } else { rows.len() + 1 }.div_ceil(cols) as f32 * pitch;
+        // the banner takes room, so the windows are smaller below it and the summary is a line above them
+        let (cols, gap) = if new.is_some() { (5, 16.0) } else if calm || rows.len() > 5 { (4, 20.0) } else { (3, 20.0) };
+        let w = (844.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+        let (h, pitch) = ((w * 0.59).round(), (w * 0.59).round() + match (calm, new) { (true, None) => 54.0, (true, _) => 50.0, (_, None) => 72.0, _ => 60.0 });
+        let head = match (calm, new) { (true, None) => 66.0, (_, None) => 0.0, (true, _) => banner::TALL + 68.0, _ => banner::TALL + 76.0 };
+        let big = if calm { rest.len() } else { rows.len() + new.is_none() as usize }.div_ceil(cols) as f32 * pitch;
         let strip = if calm || rest.is_empty() { 0.0 } else { 54.0 + rest.len().div_ceil(7) as f32 * 92.0 };
         let all = head + big + strip + 6.0;
         let end = self.fit(&ctx, top + all, top + head, pitch);
@@ -374,29 +383,32 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(&mut ui2, |ui| {
             let (space, _) = ui.allocate_exact_size(vec2(W, all + 18.0), Sense::hover());
             let (p, o) = (ui.painter().clone(), space.min + vec2(0.0, 18.0));
-            let place = |n: usize| Rect::from_min_size(o + vec2(28.0 + (n % cols) as f32 * (w + 20.0), head + (n / cols) as f32 * pitch), vec2(w, h));
+            let place = |n: usize| Rect::from_min_size(o + vec2(28.0 + (n % cols) as f32 * (w + gap), head + (n / cols) as f32 * pitch), vec2(w, h));
+            if let Some(i) = new { self.banner(ui, i, Rect::from_min_size(o + vec2(28.0, 0.0), vec2(844.0, banner::TALL)), &mut go, &mut open) }
             if calm {
+                // the line's middle and its size
+                let (line, size) = if new.is_some() { (banner::TALL + 37.0, 24.0) } else { (26.0, 30.0) };
                 let unknown = (0..tools().len()).any(|i| self.have(i).is_some() && self.newest(i).is_none());
                 // for whoever said no, or never closes the window but quits
-                if !self.stays() && self.copies.iter().any(|c| !c.is_empty()) && link(ui, o + vec2(872.0, 28.0), Align2::RIGHT_CENTER, "Tell me about updates", font("g5", 14.0), DIM, true).clicked() { self.ask_stay() }
-                p.text(o + vec2(28.0, 26.0), Align2::LEFT_CENTER, if self.copies.iter().all(|c| c.is_empty()) { "Nothing installed yet" } else if unknown || self.trouble.is_some() { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", 30.0), INK);
+                if !self.stays() && self.copies.iter().any(|c| !c.is_empty()) && link(ui, o + vec2(872.0, line + 2.0), Align2::RIGHT_CENTER, "Tell me about updates", font("g5", 14.0), DIM, true).clicked() { self.ask_stay() }
+                p.text(o + vec2(28.0, line), Align2::LEFT_CENTER, if self.copies.iter().all(|c| c.is_empty()) { "Nothing installed yet" } else if unknown || self.trouble.is_some() { "Couldn't check for updates" } else { "Everything is up to date" }, font("g7", size), INK);
                 for (n, &i) in rest.iter().enumerate() { self.quiet(ui, i, place(n), &mut go, &mut open) }
                 return;
             }
             // all the light first, so no window stands in another one's glow
             let hits: Vec<Response> = rows.iter().enumerate().map(|(n, &i)| {
-                let hit = ui.interact(Rect::from_min_size(place(n).min, vec2(w, h + 48.0)), Id::unique(("window", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let hit = ui.interact(Rect::from_min_size(place(n).min, vec2(w, h + if new.is_some() { 44.0 } else { 48.0 })), Id::unique(("window", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                 hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("What's new in {}", tools()[i].name)));
                 glow(&p, place(n), hex(tools()[i].glow), ((if hit.hovered() { 200.0 } else { 135.0 }) * self.lit(i)) as u8);
                 hit
             }).collect();
             for (n, (&i, hit)) in rows.iter().zip(hits).enumerate() {
-                self.waits(ui, i, place(n), hit.hovered(), cols == 4, &mut go);
+                if new.is_some() { self.waits_small(ui, i, place(n), hit.hovered(), &mut go) } else { self.waits(ui, i, place(n), hit.hovered(), cols == 4, &mut go) }
                 if hit.clicked() { open = Some(i) }
             }
-            self.summary(ui, place(rows.len()), &todo, &mut go);
+            if new.is_some() { self.tally(ui, Rect::from_min_size(o + vec2(28.0, banner::TALL + 16.0), vec2(844.0, 46.0)), &todo, &mut go) } else { self.summary(ui, place(rows.len()), &todo, &mut go) }
             if rest.is_empty() { return }
-            let y = o.y + big + 2.0;
+            let y = o.y + head + big + 2.0;
             p.hline(28.0..=872.0, y, Stroke::new(1.0, LINE));
             let here = rest.iter().filter(|i| self.have(**i).is_some()).count();
             if here > 0 { p.text(pos2(28.0, y + 24.0), Align2::LEFT_CENTER, "Up to date", font("g5", 13.0), DIM); }

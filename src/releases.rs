@@ -81,7 +81,7 @@ pub fn ask_site(p: &Places, now: bool) -> Option<Option<Vec<Tool>>> {
     any.then_some(list)
 }
 
-/// The site's picture of each tool, kept as a JPEG at most 1020 pixels wide. Only a picture that changed is sent again.
+/// The site's picture of each tool, kept as a JPEG at most `WIDE` pixels wide. Only a picture that changed is sent again.
 /// `new` is told the slug of each one that came in.
 pub fn pictures(p: &Places, new: impl Fn(&'static str)) {
     let dir = p.support().join("pictures");
@@ -98,13 +98,15 @@ pub fn pictures(p: &Places, new: impl Fn(&'static str)) {
     }
 }
 pub fn picture(p: &Places, t: &Tool) -> PathBuf { p.support().join(format!("pictures/{}.jpg", t.slug)) }
+/// As wide as the banner of a new plugin draws it, on a Retina screen.
+const WIDE: u32 = 1280;
 fn shrink(webp: &[u8]) -> Option<Vec<u8>> {
     let mut r = image::ImageReader::with_format(std::io::Cursor::new(webp), image::ImageFormat::WebP);
     let mut l = image::Limits::default();
     (l.max_image_width, l.max_image_height) = (Some(6000), Some(6000));
     r.limits(l);
     let im = r.decode().ok()?;
-    let mut im = if im.width() > 1020 { im.resize(1020, 6000, image::imageops::FilterType::Lanczos3) } else { im }.to_rgba8();
+    let mut im = if im.width() > WIDE { im.resize(WIDE, 6000, image::imageops::FilterType::Lanczos3) } else { im }.to_rgba8();
     // see-through corners get the colour just inside them, so no other colour shines through
     let (w, h) = im.dimensions();
     if w < 40 || h < 40 { return None }

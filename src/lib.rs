@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod crash;
 pub mod install;
 pub mod messages;
+pub mod news;
 pub mod notes;
 pub mod own;
 pub mod pictures;
