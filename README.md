@@ -2,11 +2,12 @@
 
 A Mac app that keeps the [SpaceKidLabs](https://spacekidlabs.com/tools) plugins up to date. Free, macOS 11 or later, Apple Silicon and Intel.
 
-![The app's window: four plugins with an update, and the ones that are up to date](docs/editor.png)
+![The app's window: a new plugin on top, ten plugins with an update, and the ones that are up to date](docs/editor.png)
 
 - Shows which of your plugins have an update and what's new in it.
 - Installs one or all of them, with your password once.
 - Gets the plugins you don't have yet.
+- Shows a new plugin on top for two weeks, with its video.
 - Has the manuals, with pages you can flip.
 - Sends me a question, a request or a problem, with pictures, and shows my answer.
 - Offers to send a crash report when a plugin took your DAW down. You see what's in it first.
