@@ -62,7 +62,9 @@ fn fresh(p: &Places, t: &Tool, now: bool) -> bool {
 pub fn ask_site(p: &Places, now: bool) -> Option<Option<Vec<Tool>>> {
     #[derive(Deserialize)]
     struct All { list: Option<serde_json::Value>, tools: HashMap<String, serde_json::Value> }
-    if tools().iter().all(|t| fresh(p, t, now)) { return Some(None) }
+    // a list kept by an app from before the banner has none of what the banner says, however fresh it is
+    let whole = tools().iter().any(|t| !t.since.is_empty());
+    if whole && tools().iter().all(|t| fresh(p, t, now)) { return Some(None) }
     let out = curl(p).args(["-f", "-m", "20", "--max-filesize", "5000000", "--compressed"]).arg(format!("{}/api/updates", p.site)).output().ok()?;
     if !out.status.success() || fs::create_dir_all(p.support().join("releases")).is_err() { return None }
     let all: All = serde_json::from_slice(&out.stdout).ok()?;

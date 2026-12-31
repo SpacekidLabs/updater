@@ -1,6 +1,6 @@
 //! The site's one answer for all tools, played by a small server here. GitHub is out of reach, so whatever is known came from the site.
 use std::{fs, io::{Read, Write}, net::TcpListener, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}}};
-use updater::{Places, catalog::tools, releases};
+use updater::{Places, catalog::{self, Tool, tools}, releases};
 
 fn answer(leave_out: &str, version: &str) -> String {
     let one = |t: &updater::catalog::Tool| { let f = format!("x.{}", if t.app { "dmg" } else { "pkg" }); format!(r#""{}":[{{"tag_name":"v{version}","published_at":"2026-12-24T10:00:00Z","body":"New.","draft":false,"prerelease":false,"assets":[{{"name":"{f}","browser_download_url":"https://github.com/SpacekidLabs/{}/releases/download/v1/{f}","size":5,"digest":"sha256:ab"}}]}}]"#, t.slug, t.repo) };
@@ -24,12 +24,18 @@ fn site_first_then_github() {
     let place = |k: &str| Places { root: dir.join(k), home: dir.join(k), test: true, site: site.clone() };
     let check = |p: &Places| { releases::ask_site(p, false); tools().iter().map(|t| releases::fetch(p, t, false).map(|v| v[0].version.clone())).collect::<Vec<_>>() };
 
+    let list = |since: &'static str| catalog::set(tools().iter().map(|t| Tool { since, slug: t.slug, name: t.name, repo: t.repo, file: t.file, app: t.app, glow: t.glow, hook: t.hook, video: t.video, shot: t.shot }).collect());
+    list("2026-12-24");
+
     // everything from one question, and no second question while that is fresh
     *say.lock().unwrap() = (200, answer("", "2.0.0"));
     let p = place("all");
     assert!(check(&p).iter().all(|r| r.as_deref() == Ok("2.0.0")));
     assert_eq!(releases::cached(&p, &tools()[0])[0].file.as_ref().unwrap().sha256.as_deref(), Some("ab"));
     check(&p); assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // what an app from before the banner kept is asked for again, even when it is fresh
+    list(""); check(&p); assert_eq!(asked.load(Ordering::SeqCst), 2);
+    list("2026-12-24"); check(&p); assert_eq!(asked.load(Ordering::SeqCst), 2);
 
     // a tool the site leaves out is the only one GitHub is asked for
     *say.lock().unwrap() = (200, answer("coil", "2.0.0"));
